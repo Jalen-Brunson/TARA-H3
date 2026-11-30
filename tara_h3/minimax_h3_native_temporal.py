@@ -56,7 +56,7 @@ def effective_strength(strength, rows_per_frame, mode=STRENGTH_SCALES[0]):
         return strength
     return strength * math.sqrt(TRAIN_MOTION_ROWS / rows_per_frame)
 # bias_preset -> (bias_block_start, bias_block_end, bias_sigma_min); 'custom' reads the three inputs.
-REFERENCE_MODES = ['content (TARA LoRA)', 'bias only (any LoRA)']
+REFERENCE_MODES = ['content (TARA LoRA)', 'bias only (any LoRA)', 'redistribute (any LoRA)']
 BIAS_PRESETS = {'full': (0, 99, 0.0), 'blocks 0-11 (fast)': (0, 11, 0.0), 'sigma >= 0.90 (fast)': (0, 99, 0.90), 'custom': None}
 
 def dense_backend_selection(override):
@@ -78,8 +78,8 @@ def dense_backend_selection(override):
 
 
 
-def temporal_layout(native, refs, keyframes, video_index=1):
-    if keyframes:
+def temporal_layout(native, refs, keyframes, video_index=1, allow_keyframes=False):
+    if keyframes and not allow_keyframes:
         raise ValueError('Native temporal mode cannot be combined with Add Guide, first-frame guides or history. Remove those guides.')
     required = ('position_ids', 'segments', 'seq_len', 'signature')
     if any(not hasattr(native, x) for x in required):
@@ -235,7 +235,7 @@ def structure_guided(real, free, guidance):
 def patch_temporal_model(model, video_index=1, strength=2.0, window=0.2, falloff=0.25, cap=6.0, backend=BACKENDS[0], telemetry=None,
                          structure_guidance=1.0, structure_sigma_min=0.0, bias_block_start=0, bias_block_end=10**6, bias_sigma_min=0.0,
                          strength_scale=STRENGTH_SCALES[0], token_drop_share=0.0, reference_frames=None,
-                         reference_mode=REFERENCE_MODES[0]):
+                         reference_mode=REFERENCE_MODES[0], reference_mass=1.0):
     if not 0.0 <= token_drop_share < 1.0: raise ValueError('reference_token_drop must be in [0, 1)')
     if token_drop_share > 0 and reference_frames is None:
         raise ValueError('reference_token_drop needs reference_frames: connect the same frames that go into Reference to Video as <Video N>.')
@@ -243,7 +243,13 @@ def patch_temporal_model(model, video_index=1, strength=2.0, window=0.2, falloff
     if reference_mode not in REFERENCE_MODES: raise ValueError('Unknown reference_mode')
     # bias only: the bias still uses the aligned clock, but the model keeps the native reference RoPE, so models and
     # LoRAs not trained with TARA read the motion video as an ordinary reference instead of copying it.
-    native_rope = reference_mode == REFERENCE_MODES[1]
+    native_rope = reference_mode in REFERENCE_MODES[1:]
+    # redistribute: the bias only reorders the attention given to the motion video in time; its total share stays
+    # the native one, so the model does not lean on (copy) the video more than without TARA.
+    preserve_mass = reference_mode == REFERENCE_MODES[2]
+    if not 0.0 < reference_mass <= 4.0: raise ValueError('reference_mass must be in (0, 4]')
+    if preserve_mass and token_drop_share > 0:
+        raise ValueError('redistribute does not support reference_token_drop yet; set it to 0.')
     if not math.isfinite(structure_guidance) or structure_guidance < 1.0: raise ValueError('structure_guidance must be >= 1 (1 = off)')
     if backend==BACKENDS[4] and fused is None:
         print('[TARA-H3] sage fused needs triton and sageattention; using sage partitions.',flush=True)
@@ -321,7 +327,7 @@ def patch_temporal_model(model, video_index=1, strength=2.0, window=0.2, falloff
         if native is None:
             raise RuntimeError('Native H3 layout missing. Update ComfyUI and use native AV latent conditioning.')
         if cache[0] is not native:
-            cache[:] = [native, temporal_layout(native, payload.get('refs', []), payload.get('keyframes'), video_index)]
+            cache[:] = [native, temporal_layout(native, payload.get('refs', []), payload.get('keyframes'), video_index, allow_keyframes=native_rope)]
         layout, source, target = cache[1]
         dropping = token_drop_share > 0
         model_native = native
@@ -361,6 +367,11 @@ def patch_temporal_model(model, video_index=1, strength=2.0, window=0.2, falloff
                 plan_cache[:] = [layout, None]
         elif plan_cache[0] is not layout:
             plan_cache[:] = [layout, fast.make_plan(layout.position_ids,source,target,bias_strength,window,falloff,cap)]
+            plan_cache[1].preserve_mass = preserve_mass
+            plan_cache[1].mass_log = math.log(reference_mass) if preserve_mass else 0.0
+        if preserve_mass:
+            # only the partition backends keep the motion video's logsumexp separate
+            active_backend = BACKENDS[3] if dense_backend != BACKENDS[0] else BACKENDS[0]
         if active_backend == AUGMENTED and not isinstance(plan_cache[1], augmented.LazyPlan):
             plan_cache[1] = augmented.LazyPlan(layout.position_ids[:, 0].float()/40.0, source, target, bias_strength,
                                                window, falloff, cap)
@@ -394,7 +405,7 @@ def patch_temporal_model(model, video_index=1, strength=2.0, window=0.2, falloff
         if not logged[0]:
             rows = int(source.sum()) // max(frames, 1)
             scale_note = f' (auto from {strength:g}: {rows} reference rows/frame, {TRAIN_MOTION_ROWS} in training)' if bias_strength != strength else ''
-            print(f'[TARA-H3] {core.VERSION}: <Video {video_index}>, {int(source.sum())} motion rows; {"native RoPE, bias on the aligned clock" if native_rope else "temporal RoPE aligned"}; soft window={window}s strength={bias_strength:.2f}{scale_note} cap={cap}; images remain native; Add Guide OFF; backend={"sage fused, per-row times (token drop)" if getattr(plan_cache[1], "prefer_fused", False) and fused is not None else active_backend}; packed_rows={layout.seq_len}', flush=True)
+            print(f'[TARA-H3] {core.VERSION}: <Video {video_index}>, {int(source.sum())} motion rows; {"native RoPE, bias on the aligned clock" if native_rope else "temporal RoPE aligned"}; soft window={window}s strength={bias_strength:.2f}{scale_note} cap={cap}; images remain native; Add Guide {"kept (native)" if payload.get("keyframes") else "OFF"}; backend={"sage fused, per-row times (token drop)" if getattr(plan_cache[1], "prefer_fused", False) and fused is not None else active_backend}; packed_rows={layout.seq_len}', flush=True)
             if sparse_patch is not None:
                 print('[TARA-H3] sol-attn uses the native one-pass extension when installed; otherwise frame-wise compatibility repeats work. Watch for Kitchen ONE-PASS sol kernel ACTIVE.', flush=True)
             logged[0] = True
@@ -456,6 +467,7 @@ class TARAH3TemporalAlignment:
                 'reference_token_drop': ('FLOAT', {'default':0.0,'min':0.0,'max':0.95,'step':0.05,
                     'tooltip':'Experimental (idea from CodecOPSD, arXiv 2611.31184): leave out this share of the motion video tokens that are most predictable from the previous frame (static background), so the DiT sequence is shorter. 0 = off. Needs reference_frames. With strength > 0 the exact bias runs in one pass: sage fused with per-row times (flash augmented as fallback); strength 0 keeps the selected backend.'}),
                 'reference_mode': (REFERENCE_MODES, {'default': REFERENCE_MODES[0], 'tooltip': 'content (TARA LoRA): the motion video moves onto the output clock (shared RoPE time) plus the temporal bias; use it with a LoRA trained with TARA. bias only (any LoRA): the motion video keeps its native RoPE positions, so the base model and any LoRA read it as an ordinary reference (no copying), and only the temporal bias on the aligned clock pulls output frame t toward reference frame t. Works with reference_token_drop.'}),
+                'reference_mass': ('FLOAT', {'default': 1.0, 'min': 0.05, 'max': 4.0, 'step': 0.05, 'tooltip': 'redistribute only: share of attention the output gives the motion video, relative to native H3 (1 = native). Lower = follows the prompt/LoRA more and copies the video less; the timing still comes from the bias.'}),
                 'reference_frames': ('IMAGE', {'tooltip':'The frames of the motion video, the same ones connected to Reference to Video as <Video N>. Only needed for reference_token_drop.'})}}
     RETURN_TYPES = ('MODEL',)
     FUNCTION = 'apply'
@@ -467,7 +479,7 @@ class TARAH3TemporalAlignment:
 
     def apply(self, model, motion_video_index=1, strength=2.0, window_seconds=0.2, falloff_seconds=0.25, max_penalty=6.0, attention_backend=AUTO, unique_id=None,
               structure_guidance=1.0, structure_sigma_min=0.0, strength_scale=STRENGTH_SCALES[0], bias_preset='full', bias_block_start=0, bias_block_end=99, bias_sigma_min=0.0,
-              reference_token_drop=0.0, reference_frames=None, reference_mode=REFERENCE_MODES[0]):
+              reference_token_drop=0.0, reference_frames=None, reference_mode=REFERENCE_MODES[0], reference_mass=1.0):
         if BIAS_PRESETS.get(bias_preset) is not None:
             bias_block_start, bias_block_end, bias_sigma_min = BIAS_PRESETS[bias_preset]
         def report(data):
@@ -482,7 +494,7 @@ class TARAH3TemporalAlignment:
                                      structure_guidance=structure_guidance, structure_sigma_min=structure_sigma_min,
                                      bias_block_start=bias_block_start, bias_block_end=bias_block_end, bias_sigma_min=bias_sigma_min,
                                      strength_scale=strength_scale, token_drop_share=reference_token_drop,
-                                     reference_frames=reference_frames, reference_mode=reference_mode),)
+                                     reference_frames=reference_frames, reference_mode=reference_mode, reference_mass=reference_mass),)
 
 NODE_CLASS_MAPPINGS = {'TARAH3TemporalAlignment': TARAH3TemporalAlignment}
 NODE_DISPLAY_NAME_MAPPINGS = {'TARAH3TemporalAlignment': 'TARA-H3 Temporal Alignment'}

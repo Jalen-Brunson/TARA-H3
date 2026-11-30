@@ -95,17 +95,23 @@ def attention(q,k,v,plan,flash=flash_with_lse,frame_chunk=8,reference_biases=Non
         plan._device_corrections=[(off,lo,hi,logs.to(device=q.device)) for off,lo,hi,logs in plan.corrections]
         plan._correction_device=q.device
     corrections=plan._device_corrections
+    preserve=getattr(plan,'preserve_mass',False)
     for first in range(0,plan.frames,frame_chunk):
         last=min(plan.frames,first+frame_chunk)
         start=ta+first*plan.target_frame_rows;stop=ta+last*plan.target_frame_rows
         query=q[:,:,start:stop]
         # Positive baseline: all motion keys downweighted by exp(-cap).
-        acc,lse=flash(query,k[:,:,sa:sb],v[:,:,sa:sb]);lse=lse-plan.cap
+        acc,lse=flash(query,k[:,:,sa:sb],v[:,:,sa:sb]);native_lse=lse;lse=lse-plan.cap
+        rest=None
         for lo,hi,gain in key_parts:
             part,pl=flash(query,k[:,:,lo:hi],v[:,:,lo:hi])
             if gain is not None:
                 pl=pl+gain[start-ta:stop-ta][None,None,:]
-            acc,lse=merge(acc,lse,part,pl)
+            if preserve:
+                # keep the motion video separate: its total weight is restored to the native one below
+                rest=(part,pl) if rest is None else merge(*rest,part,pl)
+            else:
+                acc,lse=merge(acc,lse,part,pl)
         acc=acc.reshape(1,heads,last-first,plan.target_frame_rows,dim)[0].permute(1,0,2,3)
         lse=lse.reshape(1,heads,last-first,plan.target_frame_rows)[0].permute(1,0,2)
         for off,lo,hi,logs in corrections:
@@ -115,5 +121,10 @@ def attention(q,k,v,plan,flash=flash_with_lse,frame_chunk=8,reference_biases=Non
             pl=pl+logs[a-lo:b-lo,None,None]
             merged,ml=merge(acc[a-first:b-first],lse[a-first:b-first],part,pl)
             acc[a-first:b-first]=merged;lse[a-first:b-first]=ml
-        out[:,:,start:stop]=acc.permute(1,0,2,3).reshape(1,heads,stop-start,dim)
+        acc=acc.permute(1,0,2,3).reshape(1,heads,stop-start,dim)
+        if preserve:
+            # Redistribute only: the bias reorders the motion video's attention in time, but the share of attention
+            # the output gives the motion video stays the native one (its unbiased logsumexp), so it copies no more.
+            acc,_=merge(rest[0],rest[1],acc,native_lse+getattr(plan,'mass_log',0.0))
+        out[:,:,start:stop]=acc
     return out

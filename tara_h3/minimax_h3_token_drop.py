@@ -23,8 +23,12 @@ SKIP = 1.0  # mean |luma diff| (0-255) under which a block is treated as a codec
 def motion_rows(native, refs, video_index=1):
     """bool [seq_len]: the packed rows of the native layout that belong to <Video video_index>."""
     source = torch.zeros(native.seq_len, dtype=torch.bool)
-    # Native packing is text, each reference's optional audio then video, targets.
+    # Native packing is text, Add Guide keyframes (cond rows), each reference's optional audio then video, targets.
     cursor = next(s[1] for s in native.segments if s[2] == 'text')
+    for a, b, kind in native.segments[1:]:
+        if kind not in ('cond', 'cond_audio'):
+            break
+        cursor = b
     videos = 0
     for ref in refs:
         kind = ref['kind']

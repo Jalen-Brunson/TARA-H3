@@ -231,3 +231,19 @@ def test_native_rope_mode_keeps_native_positions_and_biases_on_the_aligned_clock
  times=[c.cell_contents for c in ctx if isinstance(c.cell_contents,node.core.TemporalContext)][0].times
  torch.testing.assert_close(times[0],aligned.position_ids[:,0].float()/40.0)
  assert not torch.equal(aligned.position_ids[src,0],l.position_ids[src,0])
+
+def test_bias_only_accepts_add_guide_keyframes_and_finds_the_motion_rows_after_them():
+ refs=[dict(kind='image',latent_h=4,latent_w=8),dict(kind='video_audio',latent_h=8,latent_w=4,latent_t=7,ref_audio_t=3)]
+ kf=[dict(resolved_frame_index=0,latent=torch.zeros(1,24,1,8,8))]
+ l=CORE.PackedLayout(3,7,8,8,2,keyframes=kf,refs=refs);plain,_=example()
+ src=node.token_drop.motion_rows(l,refs);ref=node.token_drop.motion_rows(plain,refs)
+ cond=sum(b-a for a,b,k in l.segments if k in ('cond','cond_audio'))
+ assert cond>0 and src.sum()==ref.sum()
+ assert torch.equal(torch.nonzero(src).flatten(),torch.nonzero(ref).flatten()+cond)
+ with pytest.raises(ValueError,match='Add Guide'):node.temporal_layout(l,refs,kf)
+ aligned,s,t=node.temporal_layout(l,refs,kf,allow_keyframes=True)
+ assert torch.equal(s,src) and not (s&t).any()
+ m=Model();patched=node.patch_temporal_model(m,reference_mode=node.REFERENCE_MODES[1]);seen={}
+ def fn(x,t,**c):seen['layout']=c['minimax_payload']['layout'];return 'ok'
+ args=dict(input=torch.zeros(1),timestep=torch.ones(1),c=dict(minimax_payload=dict(layout=l,refs=refs,keyframes=kf)))
+ assert patched.model_options['model_function_wrapper'](fn,args)=='ok' and seen['layout'] is l
