@@ -57,7 +57,7 @@ The default `attention_backend = auto` runs it in one pass. A Sage INT8 Triton k
 - the reference with the penalty (weights and values);
 - the reference without the penalty (normalizer only).
 
-It merges them at the end with the formula above. It matches an exact float64 dense reference in the tests (INT8 noise only, same as the other Sage backends). A full 107-frame 416x736 render takes about 39 s on an RTX 5090, against about 34 s for `bias only` on the Kitchen one-pass kernel and 45-48 s on the partition backends.
+It merges them at the end with the formula above. It matches an exact float64 dense reference in the tests (INT8 noise only, same as the other Sage backends). A full 107-frame 416x736 render takes about 39 s on an RTX 5090, against about 34 s for `bias only` on the Kitchen one-pass kernel and 45-48 s on the partition backends. With token drop (`reference_token_drop` or the Reference Token Drop node) the same kernel reads a time per kept row; at 50 % drop a render takes about 30 s, with body-pose correlation 0.95-0.97 against 0.97 without drop.
 
 ## Results
 
@@ -79,7 +79,6 @@ Editing is kept:
 ## Limits
 
 - **Prompt-only person swap with no editing LoRA.** Reading the right reference frame also hands the model the person of that frame. Without a LoRA that says "replace them", some seeds copy that person. If you edit people with no LoRA, blur the face in the reference with `TARA-H3 Reference Anonymize`: timing still comes from body, camera and cuts. Do not use it with an editing LoRA; the LoRA needs to see whom it replaces.
-- **Token drop.** `reference_token_drop` (and the Reference Token Drop node) do not combine with redistribute yet. Use `bias only` if you need them.
 - **Guide latents.** LoRAs that take the video through Add Guide (guide latents) instead of `<Video N>` are outside TARA's scope.
 
 ## Which mode
@@ -88,7 +87,7 @@ Editing is kept:
 |---|---|
 | the base model or any LoRA with `<Video N>` | `redistribute (any LoRA)` (default) |
 | a LoRA trained with TARA | `content (TARA LoRA)` or `redistribute`; they are close |
-| token drop, maximum speed | `bias only (any LoRA)` (copies more without an editing LoRA) |
+| maximum speed (Kitchen one-pass) | `bias only (any LoRA)` (copies more without an editing LoRA) |
 
 Leave the other controls at their defaults to start; see [TARA_PARAMETERS.md](TARA_PARAMETERS.md):
 

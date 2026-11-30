@@ -325,6 +325,7 @@ This document is an openly available **technical report/software artifact**, not
 
 ## Version history
 
+- **v0.5.1 — 2026-11-30:** `redistribute` works with token drop (per-row Sage fused kernel with the separate motion-video normalizer); about 30 s per render at 50 % drop vs 39 s without.
 - **v0.5.0 — 2026-11-30:** `redistribute (any LoRA)`: native reference RoPE and a mass-preserving temporal bias (reorders the motion video's attention in time, keeps its native share), aligned for the base model, editing LoRAs and the TARA LoRA without weakening edits; Add Guide kept in the native-RoPE modes. New `TARA-H3 Reference Anonymize` node (blur the replaced subject in the motion video) for edits without an editing LoRA, where alignment alone can make the base model copy the reference person.
 - **v0.4.0 — 2026-11-30:** `bias only (any LoRA)` reference mode (native reference RoPE, temporal bias on the aligned clock) for the base model and LoRAs not trained with TARA; standalone Reference Token Drop node; measurements in the main README.
 - **v0.3.0 — 2026-11-26:** Codec-style reference token drop; Sage Fused with per-row times and the flash-augmented exact one-pass path (§3.8); evaluation on 5 clips × 3 seeds (§4.8).

@@ -52,7 +52,7 @@ Fallback chain for auto: Kitchen one-pass → sage fused → sage partitions →
 
 How it works, with illustrations: [docs/TARA_REDISTRIBUTE.md](docs/TARA_REDISTRIBUTE.md).
 
-`reference_mode = redistribute (any LoRA)` works with the base model and any LoRA that takes the video as `<Video N>`, including the TARA LoRA. The motion video keeps its native RoPE positions, so the model does not copy it the way it does under the shared clock. The temporal bias (on the aligned clock) then only **reorders** the attention that the output gives the motion video in time; the **total** share of that attention stays the native one (the motion keys' unbiased logsumexp). The output therefore looks at the right moment of the reference without leaning on it more than native H3. `reference_mass` scales that share (1 = native; lower follows the prompt more but invents more). It runs on a one-pass Sage Triton kernel that keeps a separate unbiased normalizer for the motion video (a full render is about 15 % faster than on the partition backends and about 15 % slower than `bias only` on the Kitchen one-pass); token drop does not combine with it yet. Add Guide keyframes are kept.
+`reference_mode = redistribute (any LoRA)` works with the base model and any LoRA that takes the video as `<Video N>`, including the TARA LoRA. The motion video keeps its native RoPE positions, so the model does not copy it the way it does under the shared clock. The temporal bias (on the aligned clock) then only **reorders** the attention that the output gives the motion video in time; the **total** share of that attention stays the native one (the motion keys' unbiased logsumexp). The output therefore looks at the right moment of the reference without leaning on it more than native H3. `reference_mass` scales that share (1 = native; lower follows the prompt more but invents more). It runs on a one-pass Sage Triton kernel that keeps a separate unbiased normalizer for the motion video (a full render is about 15 % faster than on the partition backends and about 15 % slower than `bias only` on the Kitchen one-pass); it combines with token drop (`reference_token_drop` or the Reference Token Drop node), which brings a render to about 30 s at 50 % drop. Add Guide keyframes are kept.
 
 Body-pose correlation with the reference (DWPose, 107 frames, clips with hard cuts):
 
@@ -86,7 +86,7 @@ On a second multi-shot clip (2 seeds) the face blur raised the swap in the first
 
 Few seeds per setup; treat the numbers as indicative.
 
-`bias only (any LoRA)` is the same without the mass preservation. It is faster (Kitchen one-pass, token drop) and aligns as well, but the bias concentrates the attention on the matching reference frame, which makes the base model copy the video more (weaker edits without an editing LoRA). Prefer `redistribute` (the default); with a TARA-trained LoRA, `content` and `redistribute` are close.
+`bias only (any LoRA)` is the same without the mass preservation. It is slightly faster (Kitchen one-pass) and aligns as well, but the bias concentrates the attention on the matching reference frame, which makes the base model copy the video more (weaker edits without an editing LoRA). Prefer `redistribute` (the default); with a TARA-trained LoRA, `content` and `redistribute` are close.
 
 ## Reference token drop (experimental)
 
