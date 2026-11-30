@@ -235,3 +235,133 @@ def test_drop_node_before_tara_is_applied_per_window_by_tara():
         keep_src = drop.keep_mask(frames[frame0:frame0 + 22], 7, 4, 2, 0.5)
         assert layout.signature == (3, 7, 8, 8, 2)
         assert layout._tara_full.seq_len - layout.seq_len == int((~keep_src).sum())  # pruned once, on this window
+
+
+def _closure(override, kind):
+    return [c.cell_contents for c in override.__closure__ if isinstance(c.cell_contents, kind)]
+
+
+def _plan(override):
+    return [c.cell_contents for c in override.__closure__ if hasattr(c.cell_contents, 'preserve_mass')][0]
+
+
+def test_redistribute_mode_keeps_native_positions_and_one_mass_preserving_plan_per_window():
+    import math
+    r = refs()
+    native = CORE.PackedLayout(3, 12, 8, 8, 4, refs=r)
+    wrapper = node.patch_temporal_model(Model(), reference_mode=node.REFERENCE_MODES[2], reference_mass=0.5,
+                                        backend=node.BACKENDS[0]).model_options['model_function_wrapper']
+    plans = []
+    for height, width in [(8, 8), (16, 12), (8, 8)]:
+        seen = {}
+        def fn(x, t, **c):
+            seen['layout'] = c['minimax_payload']['layout']
+            seen['override'] = c['transformer_options']['optimized_attention_override']
+            return 'ok'
+        assert call(wrapper, fn, dict(layout=native, refs=r), height, width) == 'ok'
+        expected = CORE.PackedLayout(3, 7, height, width, 2, refs=r)
+        torch.testing.assert_close(seen['layout'].position_ids, expected.position_ids)  # native RoPE of the real window
+        aligned, source, target = node.temporal_layout(expected, r, None)
+        ctx = _closure(seen['override'], node.core.TemporalContext)[0]
+        torch.testing.assert_close(ctx.times[0], aligned.position_ids[:, 0].float() / 40.0)  # bias on the aligned clock
+        plan = _plan(seen['override'])
+        assert plan.preserve_mass is True and plan.mass_log == pytest.approx(math.log(0.5))
+        # the plan is this window's: its target rows are the resized target, not the run's first layout
+        assert (plan.target_start, plan.target_stop) == (int(torch.nonzero(target)[0]), int(torch.nonzero(target)[-1]) + 1)
+        assert plan.target_frame_rows == (height // 2) * (width // 2)
+        plans.append(plan)
+    assert plans[0] is not plans[1] and plans[2] is plans[0]
+
+
+def test_redistribute_runs_the_mass_preserving_partition_math_on_the_window_the_blocks_see(monkeypatch):
+    # Dense float64 check of the whole chain for one resized window: wrapper -> plan -> partition attention.
+    r = refs()
+    native = CORE.PackedLayout(3, 12, 8, 8, 4, refs=r)
+    strength, window, falloff, cap, mass = 2., .2, .25, 6., 0.6
+    def oracle(q, k, v):
+        s = q.double() @ k.double().transpose(-1, -2) / q.shape[-1] ** .5
+        return (s.softmax(-1) @ v.double()).to(q.dtype), torch.logsumexp(s, -1).float()
+    original = node.fast.attention
+    monkeypatch.setattr(node.fast, 'attention', lambda q, k, v, plan, **kw: original(q, k, v, plan, **dict(kw, flash=oracle)))
+    wrapper = node.patch_temporal_model(Model(), strength=strength, window=window, falloff=falloff, cap=cap,
+                                        reference_mode=node.REFERENCE_MODES[2], reference_mass=mass,
+                                        backend=node.BACKENDS[0]).model_options['model_function_wrapper']
+    seen = {}
+    def fn(x, t, **c):
+        seen['override'] = c['transformer_options']['optimized_attention_override']
+        return 'ok'
+    call(wrapper, fn, dict(layout=native, refs=r), 16, 12)
+    expected = CORE.PackedLayout(3, 7, 16, 12, 2, refs=r)
+    aligned, source, target = node.temporal_layout(expected, r, None)
+    n = expected.seq_len
+    torch.manual_seed(2)
+    q, k, v = [torch.randn(1, 2, n, 8) for _ in range(3)]
+    out = seen['override'](None, q, k, v, 2, skip_reshape=True, skip_output_reshape=True)
+    scores = q.double() @ k.double().transpose(-1, -2) / 8 ** .5
+    t = aligned.position_ids[:, 0].double() / 40
+    pen = (strength * (torch.relu((t[:, None] - t[None, :]).abs() - window) / falloff).square()).clamp(max=cap)
+    rows, src = target.nonzero().flatten(), source.nonzero().flatten()
+    sub = scores[:, :, rows][:, :, :, src] - pen[rows][:, src]
+    shift = scores[:, :, rows][:, :, :, src].logsumexp(-1, keepdim=True) - sub.logsumexp(-1, keepdim=True) + torch.log(torch.tensor(mass))
+    biased = scores.clone()
+    biased[:, :, rows[:, None], src[None, :]] = sub + shift
+    torch.testing.assert_close(out, (biased.softmax(-1) @ v.double()).to(q.dtype), atol=1e-5, rtol=1e-4)
+    native_share = scores.softmax(-1)[:, :, rows][:, :, :, src].sum(-1)
+    new_share = biased.softmax(-1)[:, :, rows][:, :, :, src].sum(-1)
+    # logit shift log(mass): the motion video's odds against everything else scale by `mass`
+    torch.testing.assert_close(new_share / (1 - new_share), mass * native_share / (1 - native_share))
+
+
+def test_redistribute_with_token_drop_gives_each_window_its_own_per_row_plan():
+    import math
+    r, frames = refs(), two_windows()
+    native = CORE.PackedLayout(3, 12, 8, 8, 4, refs=r)
+    chained = node.patch_temporal_model(drop.patch_token_drop(Model(), frames, 0.5), reference_mode=node.REFERENCE_MODES[2],
+                                        reference_mass=0.8, backend=node.AUTO)
+    wrapper = chained.model_options['model_function_wrapper']
+    plans, keeps = {}, {}
+    for step in range(2):
+        for frame0 in (0, 22):
+            seen = {}
+            def fn(x, t, **c):
+                seen['layout'] = c['minimax_payload']['layout']
+                seen['override'] = c['transformer_options']['optimized_attention_override']
+                return 'ok'
+            assert call(wrapper, fn, dict(layout=native, refs=r), frame0=frame0) == 'ok'
+            layout = seen['layout']
+            full = CORE.PackedLayout(3, 7, 8, 8, 2, refs=r)
+            keep_src = drop.keep_mask(frames[frame0:frame0 + 22], 7, 4, 2, 0.5)
+            assert torch.equal(layout.position_ids, full.position_ids[layout._tara_keep])  # native RoPE, pruned rows
+            plan = _plan(seen['override'])
+            assert isinstance(plan, node.augmented.LazyPlan) and plan.prefer_fused
+            assert plan.preserve_mass is True and plan.mass_log == pytest.approx(math.log(0.8))
+            times, sa, sb, ta, tb = plan.rows(torch.device('cpu'))
+            # what the one-pass kernel reads: this window's kept motion rows with their own times, then the target
+            assert times.numel() == layout.seq_len and sb - sa == int(keep_src.sum()) and sa == MOTION_START
+            aligned, source, target = node.temporal_layout(full, r, None)
+            torch.testing.assert_close(times, aligned.position_ids[layout._tara_keep, 0].float() / 40.0)
+            kept_target = torch.nonzero(target[layout._tara_keep]).flatten()
+            assert (ta, tb) == (int(kept_target[0]), int(kept_target[-1]) + 1) and tb - ta == int(target.sum())
+            if step:
+                assert plans[frame0] is plan
+            plans[frame0], keeps[frame0] = plan, layout._tara_keep
+    assert plans[0] is not plans[22]
+    assert not torch.equal(keeps[0], keeps[22])  # the two windows drop different rows
+
+
+def test_redistribute_with_token_drop_refuses_to_run_without_the_one_pass_kernel(monkeypatch):
+    # No silent fallback to the plain bias: that would change the mode the user picked.
+    r, frames = refs(), two_windows()
+    native = CORE.PackedLayout(3, 12, 8, 8, 4, refs=r)
+    monkeypatch.setattr(node, 'fused', None)
+    wrapper = node.patch_temporal_model(Model(), token_drop_share=0.5, reference_frames=frames,
+                                        reference_mode=node.REFERENCE_MODES[2]).model_options['model_function_wrapper']
+    seen = {}
+    def fn(x, t, **c):
+        seen['override'] = c['transformer_options']['optimized_attention_override']
+        return 'ok'
+    call(wrapper, fn, dict(layout=native, refs=r), frame0=0)
+    n = _closure(seen['override'], node.core.TemporalContext)[0].times.shape[1]
+    q = torch.randn(1, 2, n, 8)
+    with pytest.raises(RuntimeError, match='Sage fused Triton kernel'):
+        seen['override'](None, q, q, q, 2, skip_reshape=True, skip_output_reshape=True)
