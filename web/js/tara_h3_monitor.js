@@ -97,6 +97,9 @@ app.registerExtension({
       const configured=node.onConfigure;
       node.onConfigure=function(){
         const r=configured?.apply(this,arguments);
+        // Flows saved before reference_mass existed (<= 0.4.0) carry the preview toggle's value in its slot.
+        const mass=node.widgets?.find(w=>w.name==="reference_mass");
+        if(mass && (typeof mass.value!=="number" || !(mass.value>0))) mass.value=1.0;
         for(const [id,p] of panels) if(p===panel) panels.delete(id);
         panels.set(String(node.id),panel);
         setVisible(node.properties.bfs_tara_preview !== false);
