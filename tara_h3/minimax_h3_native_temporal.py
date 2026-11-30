@@ -277,6 +277,8 @@ def patch_temporal_model(model, video_index=1, strength=2.0, window=0.2, falloff
         if upstream_drop['video_index'] != video_index:
             raise ValueError('Reference Token Drop and TARA must use the same motion_video_index.')
         token_drop_share, reference_frames = upstream_drop['drop'], upstream_drop['frames'].frames
+        if preserve_mass and token_drop_share > 0:
+            raise ValueError('redistribute does not support Reference Token Drop yet; bypass that node or use bias only.')
     if model.model_options.get(MARKER):
         raise ValueError('Native temporal alignment is already installed. Use only one native temporal node per model path.')
     net = model.get_model_object('diffusion_model')
