@@ -7,7 +7,7 @@ TARA-H3 lets the generated video follow a reference video *in time* while keepin
 1. **Shared temporal RoPE clock.** The reference video's temporal positions are shifted onto the generated video's clock, so frame *t* of the reference and frame *t* of the output share the same time coordinate.
 2. **Bounded temporal attention bias.** Generated-video queries attending to reference-video keys get a soft penalty that grows with their time distance. All other attention edges stay as they are: text, pictures, reference audio, the output's self-attention and non-target queries.
 
-It adds no learned layers. Use it with a LoRA trained with the same policy; see [Training](#training).
+It adds no learned layers. With a LoRA trained with the same policy, use the default `content` mode; see [Training](#training). With the base model or any other LoRA, use `reference_mode = bias only (any LoRA)`; see [TARA without a TARA LoRA](#tara-without-a-tara-lora-bias-only).
 
 > **TARA is not a specific LoRA.** It is a generic mechanism for time-aligning a reference video with the generated video. The examples and measurements in this repository use one LoRA trained with it, *Motion Transfer TARA v1.0* (replace the performer of the reference video with the subject of a picture). Its results reflect that task and that training run (data, length, resolution, steps), not limits of TARA itself; a differently or better trained LoRA can behave differently, and a poorly trained one will look worse with or without TARA. For example, the drift on 10 s clips reflects a LoRA trained only on 4.5 s clips. The same training code can train any task where the output should follow a reference video in time (motion transfer, character or object replacement, restyling, relighting, effects, ...).
 
@@ -25,6 +25,7 @@ Motion Transfer TARA v1.0 LoRA (one LoRA trained with TARA, not TARA itself); sa
 |---|---|
 | **TARA-H3 Temporal Alignment** | Applies the clock alignment and temporal bias to the MODEL. Route its output to the sampler/guider. |
 | TARA-H3 Reference Attention Binding (Experimental) | Per-Picture logit gains on top of TARA (connect after the Temporal Alignment node). |
+| TARA-H3 Reference Token Drop | Optional speed-up: leaves out the motion video's predictable tokens. Works alone with any H3 model or LoRA, or connected before TARA Temporal Alignment, which then applies it together with the bias. |
 | TARA-H3 Token / Word Weight Editor (Experimental) | Prompt text-key logit gains. It needs traced conditioning from [BFS Native Reference Set to Video](https://github.com/alisson-anjos/ComfyUI-BFSNodes) or the H3 CLIP plus the exact prompt. |
 
 Requirements: ComfyUI with native MiniMax H3 support; the reference video in **MiniMax H3 Reference to Video**; no Add Guide/first-frame guides on the same path; reference and output must share a 24 fps temporal grid.
@@ -47,9 +48,26 @@ The bias is the same in every backend; only the kernel changes. The default pick
 
 Fallback chain for auto: Kitchen one-pass → sage fused → sage partitions → flash partitions; each failure is logged once. With **Model Sparse Attention (sol-attn)** connected, TARA uses the sol one-pass kernel with the bias fused in (and the dense chain for steps/blocks that sol leaves dense). With `strength 0` only the clock alignment remains and the selected backend runs unchanged.
 
+## TARA without a TARA LoRA (bias only)
+
+`reference_mode = bias only (any LoRA)` keeps the motion video's native RoPE positions and applies only the temporal bias, computed on the aligned clock. The default `content` mode moves the motion video onto the output's time coordinates, which a model not trained with TARA reads as "this is the output" and copies; with native positions the model treats the video as an ordinary reference, and the bias still pulls output frame *t* toward reference frame *t*. It works with the base model and with LoRAs that take the video as `<Video N>` (not Add Guide / guide latents, which are frame-aligned already), and with `reference_token_drop`.
+
+Body-pose correlation with the reference (DWPose, 107 frames, 8-step DMD or the LoRA's own sampler; seeds 42 / 7):
+
+| LoRA (none trained with TARA) | Clip | native H3 | bias only | bias only + 50 % drop |
+|---|---|---:|---:|---:|
+| Open Regenerate 2K IC | 4 multi-cut clips | 0.27–0.66 | **0.71–0.90** | 0.69–0.88 |
+| Viggle Remake swap | `shots_7` | 0.93 / 0.73 | **0.97 / 0.96** | 0.94 / 0.78 |
+| Viggle Remake swap | `shots_20` | 0.97 / 0.87 | **0.97 / 0.97** | 0.93 / 0.89 |
+| Viggle Remake swap | `shots_29` | 0.95 / 0.94 | **0.96 / 0.96** | 0.93 / 0.94 |
+| base model + pika, performer prompt | close-up with cuts (3 seeds) | 0.47 | **0.74** | 0.69 |
+| base model + pika, performer prompt | 4 wide/long clips (3 seeds) | 0.97–0.99 | 0.86–0.98 | 0.84–0.99 |
+
+The gain is largest where the native model loses the reference timing, typically at hard cuts: there native H3 often shows the previous shot or reorders shots. A LoRA already trained to keep the timing (Remake) drifts only on some seeds, and bias only keeps those aligned; on single-shot clips the native model is already aligned and nothing changes (one seed of `long_wide` dropped to 0.62). In edits that keep the subject (e.g. replacing an arm), native H3 already follows the video and the results match. A partial RoPE shift toward the output clock was also tried: the start stays aligned but the end drifts, and at the full shift the base model copies the video, so only the two modes are exposed. Few seeds per clip; treat these numbers as indicative.
+
 ## Reference token drop (experimental)
 
-`reference_token_drop` (0–0.95) leaves out that share of the motion video's tokens that are most predictable from the previous frame — mostly static background — so the DiT sequence is shorter. The idea comes from [CodecOPSD](https://arxiv.org/abs/2611.31184); TARA-H3 uses its own implementation (block matching on luma, no H.264 encode, no extra training). Latent frame 0 is always kept and the kept tokens keep their original positions, so TARA's clock alignment is unchanged. Connect the same frames that go into **MiniMax H3 Reference to Video** to `reference_frames`.
+`reference_token_drop` (0–0.95) leaves out that share of the motion video's tokens that are most predictable from the previous frame — mostly static background — so the DiT sequence is shorter. The idea comes from [CodecOPSD](https://arxiv.org/abs/2611.31184); TARA-H3 uses its own implementation (block matching on luma, no H.264 encode, no extra training). Latent frame 0 is always kept and the kept tokens keep their original positions, so TARA's clock alignment is unchanged. Use the **TARA-H3 Reference Token Drop** node and connect the same frames that go into **MiniMax H3 Reference to Video** to its `reference_frames`. On its own it prunes the sequence for any H3 model or LoRA (native RoPE, native attention); placed before **TARA-H3 Temporal Alignment**, TARA applies the same drop together with its bias. The `reference_token_drop` input on the TARA node does the same and is kept for existing workflows.
 
 With strength > 0 the bias runs in the sage fused kernel reading a time per token row (`flash augmented`, an exact one-pass FlashAttention fallback, is used if Triton/Sage are missing); with strength 0 the selected backend runs unchanged. Not yet combined with Reference Binding, Token Weights or sparse attention.
 
@@ -103,7 +121,7 @@ git clone https://github.com/alisson-anjos/TARA-H3
 pip install sageattention triton   # optional, for the fastest backends
 ```
 
-Example workflows are in [examples/](examples/). They use the TARA-H3 node IDs (`TARAH3TemporalAlignment`, ...). The same nodes also ship in ComfyUI-BFSNodes under their `BFS...` IDs for now.
+Example workflows are in [examples/](examples/); [`tara_bias_only_any_lora.api.json`](examples/tara_bias_only_any_lora.api.json) is the minimal bias-only setup (Ref2VA + turbo LoRA + your LoRA, Reference Token Drop before TARA; drag it onto the ComfyUI canvas). They use the TARA-H3 node IDs (`TARAH3TemporalAlignment`, ...). The same nodes also ship in ComfyUI-BFSNodes under their `BFS...` IDs for now.
 
 ## Training
 

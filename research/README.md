@@ -325,6 +325,7 @@ This document is an openly available **technical report/software artifact**, not
 
 ## Version history
 
+- **v0.4.0 — 2026-11-30:** `bias only (any LoRA)` reference mode (native reference RoPE, temporal bias on the aligned clock) for the base model and LoRAs not trained with TARA; standalone Reference Token Drop node; measurements in the main README.
 - **v0.3.0 — 2026-11-26:** Codec-style reference token drop; Sage Fused with per-row times and the flash-augmented exact one-pass path (§3.8); evaluation on 5 clips × 3 seeds (§4.8).
 - **v0.2.1 — 2026-11-24:** Evaluation of motion following against native MiniMax H3 on 15 clips × 3 seeds with face-motion and DWPose body-pose measures (Section 4.7); the v1 identity analysis was withdrawn because its largest-face metric rewarded duplicated identities.
 - **v0.2.0 — 2026-11-24:** Sage Partitions, Sage Fused (Triton) and automatic backend selection; bias scheduling by noise level and block range; end-to-end sampling cost and fidelity on one clip (Section 4.4); ablations on clock alignment, bias and the LoRA (Section 4.5); report moved to the TARA-H3 repository.

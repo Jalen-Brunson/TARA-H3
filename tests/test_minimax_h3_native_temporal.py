@@ -218,3 +218,16 @@ def test_structure_guidance_extra_pass_without_video_and_sigma_cutoff():
  out=wrapper(fn,dict(input=torch.zeros(1),timestep=torch.full((1,),.2),c=dict(minimax_payload=dict(layout=l,refs=r))))
  assert calls==[True] and float(out)==3.
  with pytest.raises(ValueError,match='structure_guidance'):node.patch_temporal_model(Model(),structure_guidance=.5)
+
+def test_native_rope_mode_keeps_native_positions_and_biases_on_the_aligned_clock():
+ m=Model();patched=node.patch_temporal_model(m,reference_mode=node.REFERENCE_MODES[1])
+ l,r=example();aligned,src,_=node.temporal_layout(l,r,None);seen={}
+ def fn(x,t,**c):
+  seen['layout']=c['minimax_payload']['layout'];seen['override']=c['transformer_options']['optimized_attention_override'];return 'ok'
+ args=dict(input=torch.zeros(1),timestep=torch.ones(1),c=dict(minimax_payload=dict(layout=l,refs=r)))
+ assert patched.model_options['model_function_wrapper'](fn,args)=='ok'
+ assert seen['layout'] is l
+ ctx=seen['override'].__closure__
+ times=[c.cell_contents for c in ctx if isinstance(c.cell_contents,node.core.TemporalContext)][0].times
+ torch.testing.assert_close(times[0],aligned.position_ids[:,0].float()/40.0)
+ assert not torch.equal(aligned.position_ids[src,0],l.position_ids[src,0])
