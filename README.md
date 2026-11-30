@@ -7,7 +7,7 @@ TARA-H3 lets the generated video follow a reference video *in time* while keepin
 1. **Shared temporal RoPE clock.** The reference video's temporal positions are shifted onto the generated video's clock, so frame *t* of the reference and frame *t* of the output share the same time coordinate.
 2. **Bounded temporal attention bias.** Generated-video queries attending to reference-video keys get a soft penalty that grows with their time distance. All other attention edges stay as they are: text, pictures, reference audio, the output's self-attention and non-target queries.
 
-It adds no learned layers. With a LoRA trained with the same policy, use the default `content` mode; see [Training](#training). With the base model or any other LoRA, use `reference_mode = bias only (any LoRA)`; see [TARA without a TARA LoRA](#tara-without-a-tara-lora-bias-only).
+It adds no learned layers. The default `reference_mode = redistribute (any LoRA)` works with the base model and any LoRA; see [TARA without a TARA LoRA](#tara-without-a-tara-lora-redistribute). With a LoRA trained with the same policy, `content (TARA LoRA)` is also available; see [Training](#training).
 
 > **TARA is not a specific LoRA.** It is a generic mechanism for time-aligning a reference video with the generated video. The examples and measurements in this repository use one LoRA trained with it, *Motion Transfer TARA v1.0* (replace the performer of the reference video with the subject of a picture). Its results reflect that task and that training run (data, length, resolution, steps), not limits of TARA itself; a differently or better trained LoRA can behave differently, and a poorly trained one will look worse with or without TARA. For example, the drift on 10 s clips reflects a LoRA trained only on 4.5 s clips. The same training code can train any task where the output should follow a reference video in time (motion transfer, character or object replacement, restyling, relighting, effects, ...).
 
@@ -48,22 +48,45 @@ The bias is the same in every backend; only the kernel changes. The default pick
 
 Fallback chain for auto: Kitchen one-pass → sage fused → sage partitions → flash partitions; each failure is logged once. With **Model Sparse Attention (sol-attn)** connected, TARA uses the sol one-pass kernel with the bias fused in (and the dense chain for steps/blocks that sol leaves dense). With `strength 0` only the clock alignment remains and the selected backend runs unchanged.
 
-## TARA without a TARA LoRA (bias only)
+## TARA without a TARA LoRA (redistribute)
 
-`reference_mode = bias only (any LoRA)` keeps the motion video's native RoPE positions and applies only the temporal bias, computed on the aligned clock. The default `content` mode moves the motion video onto the output's time coordinates, which a model not trained with TARA reads as "this is the output" and copies; with native positions the model treats the video as an ordinary reference, and the bias still pulls output frame *t* toward reference frame *t*. It works with the base model and with LoRAs that take the video as `<Video N>` (not Add Guide / guide latents, which are frame-aligned already), and with `reference_token_drop`.
+How it works, with illustrations: [docs/TARA_REDISTRIBUTE.md](docs/TARA_REDISTRIBUTE.md).
 
-Body-pose correlation with the reference (DWPose, 107 frames, 8-step DMD or the LoRA's own sampler; seeds 42 / 7):
+`reference_mode = redistribute (any LoRA)` works with the base model and any LoRA that takes the video as `<Video N>`, including the TARA LoRA. The motion video keeps its native RoPE positions, so the model does not copy it the way it does under the shared clock. The temporal bias (on the aligned clock) then only **reorders** the attention that the output gives the motion video in time; the **total** share of that attention stays the native one (the motion keys' unbiased logsumexp). The output therefore looks at the right moment of the reference without leaning on it more than native H3. `reference_mass` scales that share (1 = native; lower follows the prompt more but invents more). It runs on a one-pass Sage Triton kernel that keeps a separate unbiased normalizer for the motion video (a full render is about 15 % faster than on the partition backends and about 15 % slower than `bias only` on the Kitchen one-pass); token drop does not combine with it yet. Add Guide keyframes are kept.
 
-| LoRA (none trained with TARA) | Clip | native H3 | bias only | bias only + 50 % drop |
-|---|---|---:|---:|---:|
-| Open Regenerate 2K IC | 4 multi-cut clips | 0.27–0.66 | **0.71–0.90** | 0.69–0.88 |
-| Viggle Remake swap | `shots_7` | 0.93 / 0.73 | **0.97 / 0.96** | 0.94 / 0.78 |
-| Viggle Remake swap | `shots_20` | 0.97 / 0.87 | **0.97 / 0.97** | 0.93 / 0.89 |
-| Viggle Remake swap | `shots_29` | 0.95 / 0.94 | **0.96 / 0.96** | 0.93 / 0.94 |
-| base model + pika, performer prompt | close-up with cuts (3 seeds) | 0.47 | **0.74** | 0.69 |
-| base model + pika, performer prompt | 4 wide/long clips (3 seeds) | 0.97–0.99 | 0.86–0.98 | 0.84–0.99 |
+Body-pose correlation with the reference (DWPose, 107 frames, clips with hard cuts):
 
-The gain is largest where the native model loses the reference timing, typically at hard cuts: there native H3 often shows the previous shot or reorders shots. A LoRA already trained to keep the timing (Remake) drifts only on some seeds, and bias only keeps those aligned; on single-shot clips the native model is already aligned and nothing changes (one seed of `long_wide` dropped to 0.62). In edits that keep the subject (e.g. replacing an arm), native H3 already follows the video and the results match. A partial RoPE shift toward the output clock was also tried: the start stays aligned but the end drifts, and at the full shift the base model copies the video, so only the two modes are exposed. Few seeds per clip; treat these numbers as indicative.
+| Setup | native H3 | redistribute |
+|---|---:|---:|
+| no LoRA (pika turbo), restyle to anime, 4 clips × 2 seeds | 0.22–0.93 | **0.88–0.97** (8/8 better) |
+| Open Regenerate 2K IC, 2 clips | 0.29–0.63 | **0.85–0.89** |
+| Viggle Remake swap, 3 clips × 2 seeds | 0.73–0.97 | **0.93–0.97** (6/6 equal or better) |
+| Akatz Character Swap v1.5, 2 clips | 0.91–0.93 | **0.95–0.98** |
+| Motion Transfer TARA v1.0 (TARA LoRA), 2 clips × 2 seeds | 0.07–0.87 | **0.78–0.99** (content: 0.78–0.98) |
+
+With an editing LoRA (Remake, Akatz v1.5, TARA LoRA) the edit is kept: swapped identity about equal to native, sometimes slightly lower (Akatz v1.5 on one clip: 0.59 native vs 0.54). **Without an editing LoRA the result depends on the seed:** in a prompt-only character swap on a close-up clip, one seed kept the swap like native, another copied the reference person like `bias only` does. Copying is decided in the first steps and comes from the alignment itself (reading the matching reference frame hands over the person); lowering `reference_mass`, limiting the bias to high-noise steps, or exempting the subject's tokens from the bias (that also removes the alignment on close-ups) did not fix it. For edits without an editing LoRA, hide the person first (next section).
+
+### Editing without an editing LoRA: anonymize the reference
+
+`TARA-H3 Reference Anonymize` blurs the subject being replaced (a face mask from any face detector or SAM) in the frames that go into Reference to Video. Body motion, camera and cuts still give the timing; there is no face left to copy. Chain: Load Video → Reference Anonymize (mask) → Reference to Video `<Video 1>`, TARA in `redistribute`. Default blur sigma 48 px; 24 px was too weak on close-ups.
+
+Use it **only without an editing LoRA**. With Akatz Character Swap v1.5 (one clip) the blur removed the copy but also weakened the swap (picture identity 0.52 / 0.51 in the 2nd/3rd thirds with plain redistribute vs 0.39 / 0.07 with blur): the LoRA needs to see the person it replaces. With an editing LoRA, use `redistribute` alone.
+
+Prompt-only character swap, no LoRA, close-up clip with cuts (ArcFace identity per third of the video; *picture* = new character, *original* = reference person):
+
+| | pose | picture (1st/2nd/3rd) | original (1st/2nd/3rd) |
+|---|---:|---|---|
+| native H3, seed 7 | 0.81 | 0.46 / 0.56 / 0.02 | 0.19 / 0.31 / 0.80 |
+| redistribute, seed 7 | 0.97 | 0.02 / 0.02 / 0.03 | 0.60 / 0.64 / 0.77 |
+| redistribute + face blur, seed 7 | 0.93–0.96 | 0.33–0.40 / 0.25–0.33 / 0.03–0.66 | 0.01–0.22 / 0.10–0.27 / 0.09–0.21 |
+| native H3, seed 42 | 0.74 | 0.33 / 0.52 / 0.84 | 0.28 / 0.23 / 0.05 |
+| redistribute + face blur, seed 42 | 0.98 | 0.29 / 0.34 / 0.65 | 0.22 / 0.29 / 0.12 |
+
+On a second multi-shot clip (2 seeds) the face blur raised the swap in the first shot from 0.09 to 0.33–0.36 (native 0.20–0.25) with pose 0.94–0.95 (native 0.01–0.45). Few seeds; indicative.
+
+Few seeds per setup; treat the numbers as indicative.
+
+`bias only (any LoRA)` is the same without the mass preservation. It is faster (Kitchen one-pass, token drop) and aligns as well, but the bias concentrates the attention on the matching reference frame, which makes the base model copy the video more (weaker edits without an editing LoRA). Prefer `redistribute` (the default); with a TARA-trained LoRA, `content` and `redistribute` are close.
 
 ## Reference token drop (experimental)
 
@@ -121,7 +144,7 @@ git clone https://github.com/alisson-anjos/TARA-H3
 pip install sageattention triton   # optional, for the fastest backends
 ```
 
-Example workflows are in [examples/](examples/); [`tara_bias_only_any_lora.json`](examples/tara_bias_only_any_lora.json) (API format: [`.api.json`](examples/tara_bias_only_any_lora.api.json)) is the minimal bias-only setup (Ref2VA + turbo LoRA + your LoRA, Reference Token Drop before TARA; drag it onto the ComfyUI canvas). They use the TARA-H3 node IDs (`TARAH3TemporalAlignment`, ...). The same nodes also ship in ComfyUI-BFSNodes under their `BFS...` IDs for now.
+Example workflows are in [examples/](examples/); [`tara_redistribute_any_lora.json`](examples/tara_redistribute_any_lora.json) (API format: [`.api.json`](examples/tara_redistribute_any_lora.api.json)) is the minimal any-LoRA setup (Ref2VA + turbo LoRA + your LoRA + TARA in redistribute mode; drag it onto the ComfyUI canvas). They use the TARA-H3 node IDs (`TARAH3TemporalAlignment`, ...). The same nodes also ship in ComfyUI-BFSNodes under their `BFS...` IDs for now.
 
 ## Training
 
