@@ -121,7 +121,7 @@ git clone https://github.com/alisson-anjos/TARA-H3
 pip install sageattention triton   # optional, for the fastest backends
 ```
 
-Example workflows are in [examples/](examples/); [`tara_bias_only_any_lora.api.json`](examples/tara_bias_only_any_lora.api.json) is the minimal bias-only setup (Ref2VA + turbo LoRA + your LoRA, Reference Token Drop before TARA; drag it onto the ComfyUI canvas). They use the TARA-H3 node IDs (`TARAH3TemporalAlignment`, ...). The same nodes also ship in ComfyUI-BFSNodes under their `BFS...` IDs for now.
+Example workflows are in [examples/](examples/); [`tara_bias_only_any_lora.json`](examples/tara_bias_only_any_lora.json) (API format: [`.api.json`](examples/tara_bias_only_any_lora.api.json)) is the minimal bias-only setup (Ref2VA + turbo LoRA + your LoRA, Reference Token Drop before TARA; drag it onto the ComfyUI canvas). They use the TARA-H3 node IDs (`TARAH3TemporalAlignment`, ...). The same nodes also ship in ComfyUI-BFSNodes under their `BFS...` IDs for now.
 
 ## Training
 
