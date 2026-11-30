@@ -55,3 +55,27 @@ def test_preserve_mass_redistributes_motion_attention_without_changing_its_share
     assert not torch.allclose(actual[:,:,rows],native[:,:,rows])  # the bias does move attention within the video
     w_native=scores.softmax(-1)[:,:,rows][:,:,:,src].sum(-1);w_new=biased.softmax(-1)[:,:,rows][:,:,:,src].sum(-1)
     torch.testing.assert_close(w_new,w_native)  # ...but the motion video's total share is the native one
+
+
+def test_fused_redistribute_matches_partitions():
+    import pytest
+    if not torch.cuda.is_available():
+        pytest.skip('needs CUDA')
+    try:
+        import minimax_h3_temporal_triton as tri
+    except Exception:
+        pytest.skip('needs triton + sageattention')
+    torch.manual_seed(3)
+    frames, sf, tf, text = 9, 70, 70, 600
+    n = text + frames * sf + 300 + frames * tf
+    pos = torch.zeros(n, 3, dtype=torch.float64)
+    times = torch.arange(frames, dtype=torch.float64) * (40 * 4 / 24)
+    sa, sb = text, text + frames * sf; ta, tb = sb + 300, sb + 300 + frames * tf
+    pos[sa:sb, 0] = times.repeat_interleave(sf); pos[ta:tb, 0] = times.repeat_interleave(tf)
+    src = torch.zeros(n, dtype=torch.bool); src[sa:sb] = True
+    tgt = torch.zeros(n, dtype=torch.bool); tgt[ta:tb] = True
+    plan = fast.make_plan(pos, src, tgt, 2., .2, .25, 6.); plan.preserve_mass = True; plan.mass_log = -0.5
+    q, k, v = [torch.randn(1, 4, n, 128, device='cuda', dtype=torch.bfloat16) for _ in range(3)]
+    ref = fast.attention(q, k, v, plan).float()
+    out = tri.attention(q, k, v, plan, 2., .2, .25, 6.).float()
+    assert ((out - ref).norm() / ref.norm()).item() < 0.03  # INT8 QK, like sage partitions

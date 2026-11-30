@@ -372,8 +372,9 @@ def patch_temporal_model(model, video_index=1, strength=2.0, window=0.2, falloff
             plan_cache[1].preserve_mass = preserve_mass
             plan_cache[1].mass_log = math.log(reference_mass) if preserve_mass else 0.0
         if preserve_mass:
-            # only the partition backends keep the motion video's logsumexp separate
-            active_backend = BACKENDS[3] if dense_backend != BACKENDS[0] else BACKENDS[0]
+            # one-pass Sage fused kernel with a separate motion-video normalizer (falls back to sage partitions);
+            # an explicit flash/sage partitions choice is kept.
+            active_backend = dense_backend if dense_backend in (BACKENDS[0], BACKENDS[3]) else BACKENDS[4]
         if active_backend == AUGMENTED and not isinstance(plan_cache[1], augmented.LazyPlan):
             plan_cache[1] = augmented.LazyPlan(layout.position_ids[:, 0].float()/40.0, source, target, bias_strength,
                                                window, falloff, cap)
