@@ -119,3 +119,33 @@ def test_fused_per_row_kernel_equals_the_fixed_grid_path_without_drop():
     rows, sa, sb, ta, tb = augmented.LazyPlan(t, source, target, *ARGS).rows(q.device)
     per_row = fused.attention_rows(q, k, v, rows, sa, sb, ta, tb, *ARGS)
     assert (grid.float() - per_row.float()).abs().max() < 1e-2
+
+
+def test_standalone_drop_prunes_only_the_motion_video_and_keeps_native_positions():
+    import copy, importlib.util
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location('drop_layout_fixture', root / 'tests/fixtures/comfy_h3_layout_8cfe5e1.py')
+    core = importlib.util.module_from_spec(spec); spec.loader.exec_module(core)
+    refs = [dict(kind='image', latent_h=4, latent_w=8), dict(kind='video_audio', latent_h=8, latent_w=4, latent_t=7, ref_audio_t=3)]
+    native = core.PackedLayout(3, 7, 8, 8, 2, refs=refs)
+    net = type('MiniMaxH3Model', (), {'_embed_and_pack': lambda self, *a: None})()
+
+    class Model:
+        def __init__(self): self.model_options = {}
+        def clone(self): m = Model(); m.model_options = copy.deepcopy(self.model_options); return m
+        def get_model_object(self, key): return net
+        def set_model_unet_function_wrapper(self, w): self.model_options['model_function_wrapper'] = w
+
+    patched = drop.patch_token_drop(Model(), moving_square(22, 128, 64), 0.5)
+    seen = {}
+    def fn(x, t, **c): seen['layout'] = c['minimax_payload']['layout']; return 'ok'
+    args = dict(input=torch.zeros(1), timestep=torch.ones(1), c=dict(minimax_payload=dict(layout=native, refs=refs)))
+    assert patched.model_options['model_function_wrapper'](fn, args) == 'ok'
+    pruned, source = seen['layout'], drop.motion_rows(native, refs)
+    kept = pruned._tara_keep
+    assert pruned.seq_len < native.seq_len and pruned._tara_full is native
+    assert torch.equal(pruned.position_ids, native.position_ids[kept])  # native RoPE, no clock shift
+    dropped = torch.ones(native.seq_len, dtype=torch.bool); dropped[kept] = False
+    assert source[dropped].all()  # only motion-video rows are ever dropped
+    with pytest.raises(ValueError, match='only one'):
+        drop.patch_token_drop(patched, moving_square(22, 128, 64), 0.5)

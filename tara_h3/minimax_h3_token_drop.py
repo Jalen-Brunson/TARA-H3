@@ -20,6 +20,32 @@ STEP = 2
 SKIP = 1.0  # mean |luma diff| (0-255) under which a block is treated as a codec skip
 
 
+def motion_rows(native, refs, video_index=1):
+    """bool [seq_len]: the packed rows of the native layout that belong to <Video video_index>."""
+    source = torch.zeros(native.seq_len, dtype=torch.bool)
+    # Native packing is text, each reference's optional audio then video, targets.
+    cursor = next(s[1] for s in native.segments if s[2] == 'text')
+    videos = 0
+    for ref in refs:
+        kind = ref['kind']
+        if kind == 'image':
+            cursor += (ref['latent_h']//2)*(ref['latent_w']//2)
+        elif kind == 'audio':
+            cursor += 2*ref['ref_audio_t']
+        elif kind in ('video', 'video_audio'):
+            videos += 1
+            cursor += 2*ref.get('ref_audio_t', 0)
+            n = ref['latent_t']*(ref['latent_h']//2)*(ref['latent_w']//2)
+            if videos == video_index:
+                source[cursor:cursor+n] = True
+            cursor += n
+        else:
+            raise ValueError('Unknown native H3 reference kind: '+str(kind))
+    if not source.any():
+        raise ValueError(f'Native temporal mode requires <Video {video_index}> as a native video reference. Connect Reference to Video positive conditioning.')
+    return source
+
+
 def frame_groups(latent_t):
     return [FRAME_PER_TOKEN[k % 5] for k in range(latent_t)]
 
@@ -145,3 +171,70 @@ def install_gather(net):
 
     net._embed_and_pack = embed_and_pack
     net._tara_gather_installed = True
+
+
+DROP_MARKER = 'tara_h3_reference_token_drop'
+TEMPORAL_MARKER = 'bfs_h3_native_temporal_v1'
+
+
+def patch_token_drop(model, frames, drop, video_index=1):
+    """Shorter DiT sequence for any H3 model/LoRA: drop the predictable rows of <Video video_index>, nothing else."""
+    if not 0.0 < drop < 1.0:
+        raise ValueError('reference_token_drop must be in (0, 1)')
+    if model.model_options.get(TEMPORAL_MARKER) or model.model_options.get(DROP_MARKER):
+        raise ValueError('TARA Temporal Alignment has its own reference_token_drop; use that one, or only one Reference Token Drop per model path.')
+    net = model.get_model_object('diffusion_model')
+    if net.__class__.__name__ != 'MiniMaxH3Model':
+        raise ValueError('Reference Token Drop requires a native ComfyUI MiniMaxH3 model.')
+    install_gather(net)
+    patched = model.clone()
+    previous = patched.model_options.get('model_function_wrapper')
+    cache = [None, None]
+
+    def wrapper(model_function, args):
+        conds = args.get('c', {})
+        payload = conds.get('minimax_payload') or {}
+        native = payload.get('layout')
+        if native is None:
+            raise RuntimeError('Native H3 layout missing. Update ComfyUI and use native AV latent conditioning.')
+        if cache[0] is not native:
+            refs = payload.get('refs', [])
+            source = motion_rows(native, refs, video_index)
+            blk = [r for r in refs if r['kind'] in ('video', 'video_audio')][video_index - 1]
+            x = args['input'][0] if isinstance(args['input'], (list, tuple)) else args['input']
+            keep_src = keep_mask(frames.to(x.device), blk['latent_t'], blk['latent_h']//2, blk['latent_w']//2, drop)
+            keep = torch.ones(native.seq_len, dtype=torch.bool)
+            src_idx = torch.nonzero(source).flatten()
+            keep[src_idx[~keep_src]] = False
+            print(f'[TARA-H3] reference token drop (no TARA): kept {int(keep_src.sum())}/{keep_src.numel()} rows of <Video {video_index}>; '
+                  f'packed rows {native.seq_len} -> {int(keep.sum())}', flush=True)
+            cache[:] = [native, prune_layout(native, keep)]
+        copied = dict(args, c=dict(conds, minimax_payload=dict(payload, layout=cache[1])))
+        return previous(model_function, copied) if previous else model_function(copied['input'], copied['timestep'], **copied['c'])
+
+    patched.set_model_unet_function_wrapper(wrapper)
+    patched.model_options[DROP_MARKER] = dict(drop=drop, video_index=video_index)
+    return patched
+
+
+class TARAH3ReferenceTokenDrop:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {'required': {
+            'model': ('MODEL',),
+            'reference_frames': ('IMAGE', {'tooltip': 'The frames of the motion video, the same ones connected to Reference to Video as <Video N>.'}),
+            'reference_token_drop': ('FLOAT', {'default': 0.5, 'min': 0.05, 'max': 0.95, 'step': 0.05,
+                'tooltip': 'Share of the motion video tokens to leave out, the most predictable from the previous frame (mostly static background). Shorter sequence = faster steps. 0.5 is a safe start; idea from CodecOPSD (arXiv 2611.31184).'}),
+            'motion_video_index': ('INT', {'default': 1, 'min': 1, 'max': 16, 'tooltip': 'Which <Video N> reference to prune.'})}}
+    RETURN_TYPES = ('MODEL',)
+    FUNCTION = 'apply'
+    CATEGORY = 'TARA-H3'
+    DESCRIPTION = ('Speeds up MiniMax H3 with a reference video by leaving out its predictable tokens. Works with the base '
+                   'model and any LoRA, without TARA; with TARA use its own reference_token_drop input instead.')
+
+    def apply(self, model, reference_frames, reference_token_drop=0.5, motion_video_index=1):
+        return (patch_token_drop(model, reference_frames, reference_token_drop, motion_video_index),)
+
+
+NODE_CLASS_MAPPINGS = {'TARAH3ReferenceTokenDrop': TARAH3ReferenceTokenDrop}
+NODE_DISPLAY_NAME_MAPPINGS = {'TARAH3ReferenceTokenDrop': 'TARA-H3 Reference Token Drop'}
