@@ -469,7 +469,7 @@ class TARAH3TemporalAlignment:
                     'tooltip':'Apply the temporal bias only at noise levels >= this; later steps run native attention (motion is laid down at high noise).'}),
                 'reference_token_drop': ('FLOAT', {'default':0.0,'min':0.0,'max':0.95,'step':0.05,
                     'tooltip':'Experimental (idea from CodecOPSD, arXiv 2611.31184): leave out this share of the motion video tokens that are most predictable from the previous frame (static background), so the DiT sequence is shorter. 0 = off. Needs reference_frames. With strength > 0 the exact bias runs in one pass: sage fused with per-row times (flash augmented as fallback); strength 0 keeps the selected backend.'}),
-                'reference_mode': (REFERENCE_MODES, {'default': REFERENCE_MODES[0], 'tooltip': 'content (TARA LoRA): the motion video moves onto the output clock (shared RoPE time) plus the temporal bias; use it with a LoRA trained with TARA. bias only (any LoRA): the motion video keeps its native RoPE positions, so the base model and any LoRA read it as an ordinary reference (no copying), and only the temporal bias on the aligned clock pulls output frame t toward reference frame t. Works with reference_token_drop.'}),
+                'reference_mode': (REFERENCE_MODES, {'default': REFERENCE_MODES[2], 'tooltip': 'redistribute (any LoRA, default): the motion video keeps its native RoPE positions, so the base model and any LoRA read it as an ordinary reference; the temporal bias on the aligned clock only redistributes the attention the output gives the motion video in time, its total share stays the native one (no extra copying). content (TARA LoRA): the motion video moves onto the output clock (shared RoPE time) plus the temporal bias; only for a LoRA trained with TARA. bias only (any LoRA): like redistribute without keeping the share; faster and works with reference_token_drop, but the base model copies the video more.'}),
                 'reference_mass': ('FLOAT', {'default': 1.0, 'min': 0.05, 'max': 4.0, 'step': 0.05, 'tooltip': 'redistribute only: share of attention the output gives the motion video, relative to native H3 (1 = native). Lower = follows the prompt/LoRA more and copies the video less; the timing still comes from the bias.'}),
                 'reference_frames': ('IMAGE', {'tooltip':'The frames of the motion video, the same ones connected to Reference to Video as <Video N>. Only needed for reference_token_drop.'})}}
     RETURN_TYPES = ('MODEL',)
@@ -482,7 +482,7 @@ class TARAH3TemporalAlignment:
 
     def apply(self, model, motion_video_index=1, strength=2.0, window_seconds=0.2, falloff_seconds=0.25, max_penalty=6.0, attention_backend=AUTO, unique_id=None,
               structure_guidance=1.0, structure_sigma_min=0.0, strength_scale=STRENGTH_SCALES[0], bias_preset='full', bias_block_start=0, bias_block_end=99, bias_sigma_min=0.0,
-              reference_token_drop=0.0, reference_frames=None, reference_mode=REFERENCE_MODES[0], reference_mass=1.0):
+              reference_token_drop=0.0, reference_frames=None, reference_mode=REFERENCE_MODES[2], reference_mass=1.0):
         if BIAS_PRESETS.get(bias_preset) is not None:
             bias_block_start, bias_block_end, bias_sigma_min = BIAS_PRESETS[bias_preset]
         def report(data):
