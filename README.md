@@ -25,7 +25,7 @@ Motion Transfer TARA v1.0 LoRA (one LoRA trained with TARA, not TARA itself); sa
 |---|---|
 | **TARA-H3 Temporal Alignment** | Applies the clock alignment and temporal bias to the MODEL. Route its output to the sampler/guider. |
 | TARA-H3 Reference Attention Binding (Experimental) | Per-Picture logit gains on top of TARA (connect after the Temporal Alignment node). |
-| TARA-H3 Reference Token Drop | Codec-style pruning of the motion video's predictable tokens for any H3 model or LoRA, without TARA (with TARA use its own `reference_token_drop`). |
+| TARA-H3 Reference Token Drop | Optional speed-up: leaves out the motion video's predictable tokens. Works alone with any H3 model or LoRA, or connected before TARA Temporal Alignment, which then applies it together with the bias. |
 | TARA-H3 Token / Word Weight Editor (Experimental) | Prompt text-key logit gains. It needs traced conditioning from [BFS Native Reference Set to Video](https://github.com/alisson-anjos/ComfyUI-BFSNodes) or the H3 CLIP plus the exact prompt. |
 
 Requirements: ComfyUI with native MiniMax H3 support; the reference video in **MiniMax H3 Reference to Video**; no Add Guide/first-frame guides on the same path; reference and output must share a 24 fps temporal grid.
@@ -67,7 +67,7 @@ The gain is largest where the native model loses the reference timing, typically
 
 ## Reference token drop (experimental)
 
-`reference_token_drop` (0–0.95) leaves out that share of the motion video's tokens that are most predictable from the previous frame — mostly static background — so the DiT sequence is shorter. The idea comes from [CodecOPSD](https://arxiv.org/abs/2611.31184); TARA-H3 uses its own implementation (block matching on luma, no H.264 encode, no extra training). Latent frame 0 is always kept and the kept tokens keep their original positions, so TARA's clock alignment is unchanged. Connect the same frames that go into **MiniMax H3 Reference to Video** to `reference_frames`. Without TARA, the **TARA-H3 Reference Token Drop** node does the same pruning for any H3 model or LoRA (native RoPE, native attention).
+`reference_token_drop` (0–0.95) leaves out that share of the motion video's tokens that are most predictable from the previous frame — mostly static background — so the DiT sequence is shorter. The idea comes from [CodecOPSD](https://arxiv.org/abs/2611.31184); TARA-H3 uses its own implementation (block matching on luma, no H.264 encode, no extra training). Latent frame 0 is always kept and the kept tokens keep their original positions, so TARA's clock alignment is unchanged. Use the **TARA-H3 Reference Token Drop** node and connect the same frames that go into **MiniMax H3 Reference to Video** to its `reference_frames`. On its own it prunes the sequence for any H3 model or LoRA (native RoPE, native attention); placed before **TARA-H3 Temporal Alignment**, TARA applies the same drop together with its bias. The `reference_token_drop` input on the TARA node does the same and is kept for existing workflows.
 
 With strength > 0 the bias runs in the sage fused kernel reading a time per token row (`flash augmented`, an exact one-pass FlashAttention fallback, is used if Triton/Sage are missing); with strength 0 the selected backend runs unchanged. Not yet combined with Reference Binding, Token Weights or sparse attention.
 
@@ -121,7 +121,7 @@ git clone https://github.com/alisson-anjos/TARA-H3
 pip install sageattention triton   # optional, for the fastest backends
 ```
 
-Example workflows are in [examples/](examples/). They use the TARA-H3 node IDs (`TARAH3TemporalAlignment`, ...). The same nodes also ship in ComfyUI-BFSNodes under their `BFS...` IDs for now.
+Example workflows are in [examples/](examples/); [`tara_bias_only_any_lora.api.json`](examples/tara_bias_only_any_lora.api.json) is the minimal bias-only setup (Ref2VA + turbo LoRA + your LoRA, Reference Token Drop before TARA; drag it onto the ComfyUI canvas). They use the TARA-H3 node IDs (`TARAH3TemporalAlignment`, ...). The same nodes also ship in ComfyUI-BFSNodes under their `BFS...` IDs for now.
 
 ## Training
 

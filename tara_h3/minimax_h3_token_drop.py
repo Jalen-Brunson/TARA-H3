@@ -174,6 +174,15 @@ def install_gather(net):
 
 
 DROP_MARKER = 'tara_h3_reference_token_drop'
+
+
+class SharedFrames:
+    """The drop node's reference frames, carried in model_options without being copied by ModelPatcher.clone()."""
+    def __init__(self, frames):
+        self.frames = frames
+
+    def __deepcopy__(self, memo):
+        return self
 TEMPORAL_MARKER = 'bfs_h3_native_temporal_v1'
 
 
@@ -181,8 +190,10 @@ def patch_token_drop(model, frames, drop, video_index=1):
     """Shorter DiT sequence for any H3 model/LoRA: drop the predictable rows of <Video video_index>, nothing else."""
     if not 0.0 < drop < 1.0:
         raise ValueError('reference_token_drop must be in (0, 1)')
-    if model.model_options.get(TEMPORAL_MARKER) or model.model_options.get(DROP_MARKER):
-        raise ValueError('TARA Temporal Alignment has its own reference_token_drop; use that one, or only one Reference Token Drop per model path.')
+    if model.model_options.get(TEMPORAL_MARKER):
+        raise ValueError('Connect Reference Token Drop before TARA Temporal Alignment (TARA then applies the drop with its bias).')
+    if model.model_options.get(DROP_MARKER):
+        raise ValueError('Use only one Reference Token Drop per model path.')
     net = model.get_model_object('diffusion_model')
     if net.__class__.__name__ != 'MiniMaxH3Model':
         raise ValueError('Reference Token Drop requires a native ComfyUI MiniMaxH3 model.')
@@ -197,6 +208,8 @@ def patch_token_drop(model, frames, drop, video_index=1):
         native = payload.get('layout')
         if native is None:
             raise RuntimeError('Native H3 layout missing. Update ComfyUI and use native AV latent conditioning.')
+        if getattr(native, '_tara_keep', None) is not None:  # TARA downstream already applied this drop
+            return previous(model_function, args) if previous else model_function(args['input'], args['timestep'], **conds)
         if cache[0] is not native:
             refs = payload.get('refs', [])
             source = motion_rows(native, refs, video_index)
@@ -213,7 +226,7 @@ def patch_token_drop(model, frames, drop, video_index=1):
         return previous(model_function, copied) if previous else model_function(copied['input'], copied['timestep'], **copied['c'])
 
     patched.set_model_unet_function_wrapper(wrapper)
-    patched.model_options[DROP_MARKER] = dict(drop=drop, video_index=video_index)
+    patched.model_options[DROP_MARKER] = dict(drop=drop, video_index=video_index, frames=SharedFrames(frames))
     return patched
 
 
@@ -230,7 +243,8 @@ class TARAH3ReferenceTokenDrop:
     FUNCTION = 'apply'
     CATEGORY = 'TARA-H3'
     DESCRIPTION = ('Speeds up MiniMax H3 with a reference video by leaving out its predictable tokens. Works with the base '
-                   'model and any LoRA, without TARA; with TARA use its own reference_token_drop input instead.')
+                   'model and any LoRA. With TARA, connect it before TARA Temporal Alignment, which then applies the drop '
+                   'together with its temporal bias.')
 
     def apply(self, model, reference_frames, reference_token_drop=0.5, motion_video_index=1):
         return (patch_token_drop(model, reference_frames, reference_token_drop, motion_video_index),)

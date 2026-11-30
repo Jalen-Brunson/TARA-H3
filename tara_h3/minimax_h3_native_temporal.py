@@ -263,8 +263,14 @@ def patch_temporal_model(model, video_index=1, strength=2.0, window=0.2, falloff
         raise ValueError('motion_video_index must be a positive integer')
     if model is None:
         raise ValueError('Native temporal mode needs the MODEL input. Route this node MODEL output to the sampler/guider.')
-    if model.model_options.get(token_drop.DROP_MARKER):
-        raise ValueError('Reference Token Drop is already on this model; remove it and use reference_token_drop on this node instead.')
+    upstream_drop = model.model_options.get(token_drop.DROP_MARKER)
+    if upstream_drop:
+        # A Reference Token Drop node before TARA: apply its drop here, with the bias, on the same <Video N>.
+        if token_drop_share > 0:
+            raise ValueError('Reference Token Drop is already connected before this node; set reference_token_drop here to 0.')
+        if upstream_drop['video_index'] != video_index:
+            raise ValueError('Reference Token Drop and TARA must use the same motion_video_index.')
+        token_drop_share, reference_frames = upstream_drop['drop'], upstream_drop['frames'].frames
     if model.model_options.get(MARKER):
         raise ValueError('Native temporal alignment is already installed. Use only one native temporal node per model path.')
     net = model.get_model_object('diffusion_model')
