@@ -79,3 +79,33 @@ def test_fused_redistribute_matches_partitions():
     ref = fast.attention(q, k, v, plan).float()
     out = tri.attention(q, k, v, plan, 2., .2, .25, 6.).float()
     assert ((out - ref).norm() / ref.norm()).item() < 0.03  # INT8 QK, like sage partitions
+
+
+def test_fused_redistribute_with_pruned_motion_rows_matches_dense():
+    import pytest
+    if not torch.cuda.is_available():
+        pytest.skip('needs CUDA')
+    try:
+        import minimax_h3_temporal_triton as tri
+    except Exception:
+        pytest.skip('needs triton + sageattention')
+    torch.manual_seed(4)
+    # token drop: every motion frame keeps a different number of rows
+    kept = [70, 31, 52, 18, 66, 40, 25, 70, 44]
+    tf, text, mid = 70, 600, 300
+    frame_t = torch.arange(len(kept), dtype=torch.float32) * (4 / 24)
+    src_t = torch.cat([frame_t[i].repeat(r) for i, r in enumerate(kept)])
+    sa = text; sb = sa + src_t.numel(); ta = sb + mid; tb = ta + len(kept) * tf
+    n = tb + 50
+    times = torch.zeros(n); times[sa:sb] = src_t; times[ta:tb] = frame_t.repeat_interleave(tf)
+    q, k, v = [torch.randn(1, 4, n, 128, device='cuda', dtype=torch.bfloat16) for _ in range(3)]
+    strength, window, falloff, cap, mass_log = 2., .2, .25, 6., -0.4
+    out = tri.attention_preserve(q, k, v, times.cuda(), sa, sb, ta, tb, strength, window, falloff, cap, mass_log).float()
+    scores = q.double() @ k.double().transpose(-1, -2) / 128 ** .5
+    dt = (times[ta:tb, None] - times[None, sa:sb]).abs().double().cuda()
+    pen = (strength * (torch.relu(dt - window) / falloff).square()).clamp(max=cap)
+    sub = scores[:, :, ta:tb, sa:sb] - pen
+    shift = scores[:, :, ta:tb, sa:sb].logsumexp(-1, keepdim=True) - sub.logsumexp(-1, keepdim=True) + mass_log
+    biased = scores.clone(); biased[:, :, ta:tb, sa:sb] = sub + shift
+    ref = (biased.softmax(-1) @ v.double()).float()
+    assert ((out - ref).norm() / ref.norm()).item() < 0.03  # INT8 QK
