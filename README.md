@@ -62,7 +62,25 @@ Body-pose correlation with the reference (DWPose, 107 frames, clips with hard cu
 | Akatz Character Swap v1.5, 2 clips | 0.91–0.93 | **0.95–0.98** |
 | Motion Transfer TARA v1.0 (TARA LoRA), 2 clips × 2 seeds | 0.07–0.87 | **0.78–0.99** (content: 0.78–0.98) |
 
-With an editing LoRA (Remake, Akatz v1.5, TARA LoRA) the edit is kept: swapped identity about equal to native, sometimes slightly lower (Akatz v1.5 on one clip: 0.59 native vs 0.54). **Without an editing LoRA the result depends on the seed:** in a prompt-only character swap on a close-up clip, one seed kept the swap like native, another copied the reference person like `bias only` does. Copying is decided in the first steps and comes from the alignment itself (reading the matching reference frame hands over the person); lowering `reference_mass`, limiting the bias to high-noise steps, or exempting the subject's tokens from the bias (that also removes the alignment on close-ups) did not fix it. For edits without an editing LoRA, native H3 is the safer choice. Few seeds per setup; treat the numbers as indicative.
+With an editing LoRA (Remake, Akatz v1.5, TARA LoRA) the edit is kept: swapped identity about equal to native, sometimes slightly lower (Akatz v1.5 on one clip: 0.59 native vs 0.54). **Without an editing LoRA the result depends on the seed:** in a prompt-only character swap on a close-up clip, one seed kept the swap like native, another copied the reference person like `bias only` does. Copying is decided in the first steps and comes from the alignment itself (reading the matching reference frame hands over the person); lowering `reference_mass`, limiting the bias to high-noise steps, or exempting the subject's tokens from the bias (that also removes the alignment on close-ups) did not fix it. For edits without an editing LoRA, hide the person first (next section).
+
+### Editing without an editing LoRA: anonymize the reference
+
+`TARA-H3 Reference Anonymize` blurs the subject being replaced (a face mask from any face detector or SAM) in the frames that go into Reference to Video. Body motion, camera and cuts still give the timing; there is no face left to copy. Chain: Load Video → Reference Anonymize (mask) → Reference to Video `<Video 1>`, TARA in `redistribute`. Default blur sigma 48 px; 24 px was too weak on close-ups.
+
+Prompt-only character swap, no LoRA, close-up clip with cuts (ArcFace identity per third of the video; *picture* = new character, *original* = reference person):
+
+| | pose | picture (1st/2nd/3rd) | original (1st/2nd/3rd) |
+|---|---:|---|---|
+| native H3, seed 7 | 0.81 | 0.46 / 0.56 / 0.02 | 0.19 / 0.31 / 0.80 |
+| redistribute, seed 7 | 0.97 | 0.02 / 0.02 / 0.03 | 0.60 / 0.64 / 0.77 |
+| redistribute + face blur, seed 7 | 0.93–0.96 | 0.33–0.40 / 0.25–0.33 / 0.03–0.66 | 0.01–0.22 / 0.10–0.27 / 0.09–0.21 |
+| native H3, seed 42 | 0.74 | 0.33 / 0.52 / 0.84 | 0.28 / 0.23 / 0.05 |
+| redistribute + face blur, seed 42 | 0.98 | 0.29 / 0.34 / 0.65 | 0.22 / 0.29 / 0.12 |
+
+On a second multi-shot clip (2 seeds) the face blur raised the swap in the first shot from 0.09 to 0.33–0.36 (native 0.20–0.25) with pose 0.94–0.95 (native 0.01–0.45). Few seeds; indicative.
+
+Few seeds per setup; treat the numbers as indicative.
 
 `bias only (any LoRA)` is the same without the mass preservation. It is faster (Kitchen one-pass, token drop) and aligns as well, but the bias concentrates the attention on the matching reference frame, which makes the base model copy the video more (weaker edits without an editing LoRA). Prefer `redistribute`; with a TARA-trained LoRA, `content` (the default) and `redistribute` are close.
 

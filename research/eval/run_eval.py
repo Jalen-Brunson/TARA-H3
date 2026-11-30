@@ -34,7 +34,7 @@ MODELS = {
 def graph(clip, variant, seed, picture, prompt, models, prefix):
     tara = {"model": ["4", 0], "motion_video_index": 1, "strength": 2.0, "window_seconds": 0.2,
             "falloff_seconds": 0.25, "max_penalty": 6.0, "attention_backend": "auto (fastest)"}
-    tara.update({k: v for k, v in variant.items() if k not in ("tara_lora_strength", "reference_width", "reference_height", "native")})
+    tara.update({k: v for k, v in variant.items() if k not in ("tara_lora_strength", "reference_width", "reference_height", "native", "anonymize_mask_video")})
     W, H, n = clip["width"], clip["height"], clip["frames"]
     rw, rh = variant.get("reference_width", W), variant.get("reference_height", H)
     g = {
@@ -67,6 +67,13 @@ def graph(clip, variant, seed, picture, prompt, models, prefix):
     if variant.get("reference_token_drop", 0) > 0:
         # Codec-style pruning of the motion video's tokens needs the same frames that go into Reference to Video.
         g["5"]["inputs"]["reference_frames"] = ["10", 0]
+    if variant.get("anonymize_mask_video"):
+        # Blur the subject in the motion video (TARA-H3 Reference Anonymize) from a white-on-black mask video.
+        g["30"] = {"class_type": "VHS_LoadVideoFFmpeg", "inputs": {"video": variant["anonymize_mask_video"], "force_rate": 24.0,
+                   "custom_width": rw, "custom_height": rh, "frame_load_cap": n, "start_time": clip.get("start", 0.0)}}
+        g["31"] = {"class_type": "ImageToMask", "inputs": {"image": ["30", 0], "channel": "red"}}
+        g["32"] = {"class_type": "TARAH3ReferenceAnonymize", "inputs": {"images": ["10", 0], "mask": ["31", 0], "blur": 48.0, "feather": 8.0, "grow": 0}}
+        g["12"]["inputs"]["ref_videos.ref_video_0"] = ["32", 0]
     if variant.get("native"):
         # Baseline: MiniMax H3 native reference conditioning, no TARA node (no clock alignment, no bias).
         del g["5"]
