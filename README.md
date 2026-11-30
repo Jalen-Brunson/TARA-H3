@@ -68,6 +68,8 @@ With an editing LoRA (Remake, Akatz v1.5, TARA LoRA) the edit is kept: swapped i
 
 `TARA-H3 Reference Anonymize` blurs the subject being replaced (a face mask from any face detector or SAM) in the frames that go into Reference to Video. Body motion, camera and cuts still give the timing; there is no face left to copy. Chain: Load Video → Reference Anonymize (mask) → Reference to Video `<Video 1>`, TARA in `redistribute`. Default blur sigma 48 px; 24 px was too weak on close-ups.
 
+Use it **only without an editing LoRA**. With Akatz Character Swap v1.5 (one clip) the blur removed the copy but also weakened the swap (picture identity 0.52 / 0.51 in the 2nd/3rd thirds with plain redistribute vs 0.39 / 0.07 with blur): the LoRA needs to see the person it replaces. With an editing LoRA, use `redistribute` alone.
+
 Prompt-only character swap, no LoRA, close-up clip with cuts (ArcFace identity per third of the video; *picture* = new character, *original* = reference person):
 
 | | pose | picture (1st/2nd/3rd) | original (1st/2nd/3rd) |
