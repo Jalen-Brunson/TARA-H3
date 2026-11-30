@@ -54,6 +54,74 @@ def frame_groups(latent_t):
     return [FRAME_PER_TOKEN[k % 5] for k in range(latent_t)]
 
 
+# Window samplers (H3 Hybrid Windows, MMH3 looping/joint samplers) publish the timeline frame their current window
+# starts at under these transformer_options keys; a plain single-window run has neither (frame 0).
+FRAME0_KEYS = ('mmh3_control_frame0', 'hybrid_window_frame0')
+
+
+def actual_signature(native, conds):
+    """(text, t, h, w, audio) of the window this call really samples.
+
+    extra_conds builds the layout once per sampling run. Context/window samplers and an upscale between stages then
+    hand the model a different target, and core rebuilds any layout whose signature does not match -- which would
+    silently undo a pruned or time-aligned layout. Matching the actual window first avoids that."""
+    shapes = conds.get('latent_shapes')
+    if shapes is None:
+        return native.signature
+    vs = shapes[0]
+    return (conds['c_crossattn'].shape[1], vs[2], (vs[3]+1)//2*2, (vs[4]+1)//2*2, shapes[1][-1])
+
+
+def window_layout(native, signature, payload):
+    """The native layout for the actual window: `native` itself when it already matches."""
+    if native.signature == signature:
+        return native
+    return type(native)(*signature, keyframes=payload.get('keyframes'), refs=payload.get('refs'))
+
+
+def window_frame0(conds):
+    options = conds.get('transformer_options') or {}
+    for key in FRAME0_KEYS:
+        if options.get(key) is not None:
+            return int(options[key])
+    return 0
+
+
+def window_frames(frames, frame0, latent_t):
+    """(frames of this window's motion reference, first frame used).
+
+    A windowed run re-slices the motion video per window from the window's first timeline frame, so the drop mask
+    must be measured on those frames, not on the first frames of the clip."""
+    need = sum(frame_groups(latent_t))
+    total = int(frames.shape[0])
+    if frame0 + need <= total:
+        return frames[frame0:frame0 + need], frame0
+    if frame0 and need <= total < need + 17:
+        # The IMAGE is exactly one reference long: this <Video N> is not windowed (a clip that rides whole in every
+        # window), so every window sees the same frames.
+        return frames[:need], 0
+    if not frame0:
+        raise ValueError(f'reference_frames has {total} frames; the motion video needs {need}. '
+                         'Connect the same frames that go into Reference to Video.')
+    raise ValueError(f'reference_frames has {total} frames, but this window starts at frame {frame0} and its motion '
+                     f'reference covers {need} frames. Connect the whole motion video that is windowed for the run '
+                     '(the same frames that go into the reference encoder), not one window of it.')
+
+
+def window_keep_mask(cache, frames, frame0, block, drop, device=None):
+    """keep_mask for the window at `frame0`, measured once per window: (mask, first frame used, newly measured)."""
+    rows_h, rows_w = block['latent_h']//2, block['latent_w']//2
+    window, start = window_frames(frames, frame0, block['latent_t'])
+    key = (start, block['latent_t'], rows_h, rows_w, float(drop))
+    fresh = key not in cache
+    if fresh:
+        while len(cache) >= 64:
+            cache.pop(next(iter(cache)))
+        # Only this window's frames go to the device, never the whole clip.
+        cache[key] = keep_mask(window if device is None else window.to(device), block['latent_t'], rows_h, rows_w, drop)
+    return cache[key], start, fresh
+
+
 def _luma(frames):
     # frames [T, H, W, 3] float in [0, 1] -> [T, 1, H, W] luma 0-255
     rgb = frames[..., :3].permute(0, 3, 1, 2).float() * 255.0
@@ -204,7 +272,7 @@ def patch_token_drop(model, frames, drop, video_index=1):
     install_gather(net)
     patched = model.clone()
     previous = patched.model_options.get('model_function_wrapper')
-    cache = [None, None]
+    states, masks = {}, {}
 
     def wrapper(model_function, args):
         conds = args.get('c', {})
@@ -214,19 +282,27 @@ def patch_token_drop(model, frames, drop, video_index=1):
             raise RuntimeError('Native H3 layout missing. Update ComfyUI and use native AV latent conditioning.')
         if getattr(native, '_tara_keep', None) is not None:  # TARA downstream already applied this drop
             return previous(model_function, args) if previous else model_function(args['input'], args['timestep'], **conds)
-        if cache[0] is not native:
+        # One entry per window: window samplers alternate between windows, and each has its own frames and layout.
+        signature, frame0 = actual_signature(native, conds), window_frame0(conds)
+        key = (id(native), signature, frame0)
+        state = states.get(key)
+        if state is None or state[0] is not native:
             refs = payload.get('refs', [])
-            source = motion_rows(native, refs, video_index)
+            current = window_layout(native, signature, payload)
+            source = motion_rows(current, refs, video_index)
             blk = [r for r in refs if r['kind'] in ('video', 'video_audio')][video_index - 1]
             x = args['input'][0] if isinstance(args['input'], (list, tuple)) else args['input']
-            keep_src = keep_mask(frames.to(x.device), blk['latent_t'], blk['latent_h']//2, blk['latent_w']//2, drop)
-            keep = torch.ones(native.seq_len, dtype=torch.bool)
+            keep_src, start, fresh = window_keep_mask(masks, frames, frame0, blk, drop, x.device)
+            keep = torch.ones(current.seq_len, dtype=torch.bool)
             src_idx = torch.nonzero(source).flatten()
             keep[src_idx[~keep_src]] = False
-            print(f'[TARA-H3] reference token drop (no TARA): kept {int(keep_src.sum())}/{keep_src.numel()} rows of <Video {video_index}>; '
-                  f'packed rows {native.seq_len} -> {int(keep.sum())}', flush=True)
-            cache[:] = [native, prune_layout(native, keep)]
-        copied = dict(args, c=dict(conds, minimax_payload=dict(payload, layout=cache[1])))
+            if fresh:
+                print(f'[TARA-H3] reference token drop (no TARA): kept {int(keep_src.sum())}/{keep_src.numel()} rows of <Video {video_index}> '
+                      f'(reference frames from {start}); packed rows {current.seq_len} -> {int(keep.sum())}', flush=True)
+            while len(states) >= 32:
+                states.pop(next(iter(states)))
+            state = states[key] = (native, prune_layout(current, keep))
+        copied = dict(args, c=dict(conds, minimax_payload=dict(payload, layout=state[1])))
         return previous(model_function, copied) if previous else model_function(copied['input'], copied['timestep'], **copied['c'])
 
     patched.set_model_unet_function_wrapper(wrapper)

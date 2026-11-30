@@ -230,3 +230,27 @@ Both tests used 22 latent frames, 7,062 guide rows, one warmup and one timed eva
 CPU tests validate the temporal policy against the dense oracle, official-node recognition, owned-hook isolation and dense-window fallback. A CUDA random-input test at `[1, 2, 1248, 128]` produced finite output. Forcing all keys exact gave relative output norm error 0.01332 against FP32; the ordinary tau=1.3 sparse/pooled version gave 0.46068 on those random inputs. The latter is a substantial numerical difference, not evidence of visual quality or a universal model error. Real H3 video quality still requires evaluation. Diagnostics are recorded in [the initial sol-attn benchmark data](benchmarks/h3_sol_temporal_initial.json).
 
 Neither this feature nor its tests change the active training backend.
+
+## Hybrid windows, PTD and per-window token drop (local `jb/main`, not upstream)
+
+Window samplers (`H3HybridWindows`, the MMH3 looping/joint samplers) hand the model a different target per window, and
+an upscale between stages changes its size. ComfyUI builds the H3 layout once per sampling run and rebuilds any layout
+whose signature does not match the call, which would undo the clock alignment or the token drop. Both the Temporal
+Alignment node and the Reference Token Drop node therefore build their layout for the **actual window** of each call
+(`latent_shapes` + text length), in `content` and `bias only` mode, and for the structure-guidance pass.
+
+- Feed the motion clip through native reference conditioning with `window_ref_video` on and the sampler's own
+  chunk/overlap settings; leave the sampler's Add Guide inputs disconnected. Put the node before `H3HybridWindows` so
+  the sequential stage and the joint finish both inherit it. Reference and target sizes can differ; their temporal
+  grids must match.
+- **Token drop is measured per window.** Connect the WHOLE motion video (the same frames that go into the reference
+  encoder) to `reference_frames`. Each window is measured on its own frames, starting at the timeline frame the
+  sampler publishes as `mmh3_control_frame0` (the frame the encoder cuts that window from), once per window. A clip
+  that ends before a window raises instead of being measured on the wrong frames. A clip exactly one reference long
+  is treated as not windowed.
+- Caches are kept per window, so a joint stage that alternates between windows does not rebuild the layout, the
+  attention plan or the drop mask on every model call.
+- Token drop still refuses Model Sparse Attention (sol-attn), Reference Binding and Token Weights.
+
+Tests: `tests/test_tara_h3_windows.py` (CPU), and `/workspace/analysis/tara_h3_port_20261130/test_integration.py`
+(real tiny H3 + PTD + Hybrid Windows + upscale, six variants). Visual quality still needs a real render.

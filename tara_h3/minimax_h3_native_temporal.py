@@ -295,19 +295,27 @@ def patch_temporal_model(model, video_index=1, strength=2.0, window=0.2, falloff
         sol.native_kernel.prepare_model(model)
     patched = model.clone()
     previous = patched.model_options.get('model_function_wrapper')
-    cache = [None, None]
     logged = [False]
-    plan_cache = [None, None]
     calls = [0]
-    reference_cache = [None, None, None, None]
-    token_cache = [None, None, None, None]
-    free_cache = [None, None]
-    drop_cache = [None, None]
     failed_backends = set()
+    states, masks = {}, {}
+
+    def window_state(native, signature, frame0):
+        # One set of caches per window. Window samplers resize the target after extra_conds built its layout and
+        # alternate between windows (each with its own layout and, with token drop, its own frames), so a single
+        # slot would be rebuilt on every model call.
+        key = (id(native), signature, frame0)
+        state = states.get(key)
+        if state is None or state[0] is not native:
+            while len(states) >= 32:
+                states.pop(next(iter(states)))
+            # native, cache, plan_cache, reference_cache, token_cache, free_cache, drop_cache
+            state = states[key] = (native, [None]*3, [None]*2, [None]*4, [None]*4, [None]*2, [None]*2)
+        return state[1:]
     if token_drop_share > 0:
         token_drop.install_gather(net)
 
-    def pruned(native, payload, layout, source, target, device):
+    def pruned(native, payload, layout, source, target, device, frame0):
         refs, videos = payload.get('refs', []), 0
         blk = None
         for ref in refs:
@@ -315,14 +323,15 @@ def patch_temporal_model(model, video_index=1, strength=2.0, window=0.2, falloff
                 videos += 1
                 if videos == video_index:
                     blk = ref
-        keep_src = token_drop.keep_mask(reference_frames.to(device), blk['latent_t'], blk['latent_h']//2, blk['latent_w']//2, token_drop_share)
+        keep_src, start, fresh = token_drop.window_keep_mask(masks, reference_frames, frame0, blk, token_drop_share, device)
         if keep_src.numel() != int(source.sum()):
             raise RuntimeError('reference token drop: mask size does not match the motion rows')
         keep = torch.ones(layout.seq_len, dtype=torch.bool)
         src_idx = torch.nonzero(source).flatten()
         keep[src_idx[~keep_src]] = False
-        print(f'[TARA-H3] reference token drop: kept {int(keep_src.sum())}/{keep_src.numel()} motion rows '
-              f'({100*(1-keep_src.float().mean()):.0f}% dropped); packed rows {layout.seq_len} -> {int(keep.sum())}', flush=True)
+        if fresh:
+            print(f'[TARA-H3] reference token drop: kept {int(keep_src.sum())}/{keep_src.numel()} motion rows '
+                  f'({100*(1-keep_src.float().mean()):.0f}% dropped, reference frames from {start}); packed rows {layout.seq_len} -> {int(keep.sum())}', flush=True)
         return token_drop.prune_layout(layout, keep), source[keep], target[keep], token_drop.prune_layout(native, keep)
 
     def wrapper(model_function, args):
@@ -331,15 +340,20 @@ def patch_temporal_model(model, video_index=1, strength=2.0, window=0.2, falloff
         native = payload.get('layout')
         if native is None:
             raise RuntimeError('Native H3 layout missing. Update ComfyUI and use native AV latent conditioning.')
-        if cache[0] is not native:
-            cache[:] = [native, temporal_layout(native, payload.get('refs', []), payload.get('keyframes'), video_index, allow_keyframes=native_rope)]
-        layout, source, target = cache[1]
         dropping = token_drop_share > 0
-        model_native = native
+        signature = token_drop.actual_signature(native, conds)
+        frame0 = token_drop.window_frame0(conds) if dropping else 0
+        cache, plan_cache, reference_cache, token_cache, free_cache, drop_cache = window_state(native, signature, frame0)
+        if cache[0] is not native:
+            # Align the actual window before core can rebuild the layout (Hybrid Windows, upscale between stages).
+            current = token_drop.window_layout(native, signature, payload)
+            cache[:] = [native, temporal_layout(current, payload.get('refs', []), payload.get('keyframes'), video_index, allow_keyframes=native_rope), current]
+        layout, source, target = cache[1]
+        model_native = current = cache[2]
         if dropping:
             if drop_cache[0] is not native:
                 dev = args['input'][0].device if isinstance(args['input'], (list, tuple)) else args['input'].device
-                drop_cache[:] = [native, pruned(native, payload, layout, source, target, dev)]
+                drop_cache[:] = [native, pruned(current, payload, layout, source, target, dev, frame0)]
             layout, source, target, model_native = drop_cache[1]
         frames = torch.unique_consecutive(layout.position_ids[source, 0]).numel()
         bias_strength = effective_strength(strength, int(source.sum()) // max(frames, 1), strength_scale)
@@ -429,7 +443,8 @@ def patch_temporal_model(model, video_index=1, strength=2.0, window=0.2, falloff
         if structure_guidance > 1.0 and sigma >= structure_sigma_min:
             # Second pass without the motion video and without the temporal patch (no source rows to bias).
             if free_cache[0] is not native:
-                free_cache[:] = [native, structure_free_payload(payload, native, video_index)]
+                # Same actual-window layout as the aligned pass.
+                free_cache[:] = [native, structure_free_payload(payload, current, video_index)]
                 print(f'[TARA-H3] structure guidance w={structure_guidance:g} at sigma >= {structure_sigma_min:g}: one extra pass without <Video {video_index}> per step', flush=True)
             free_args = dict(args, c=dict(conds, minimax_payload=free_cache[1]))
             free = previous(model_function, free_args) if previous else model_function(free_args['input'], free_args['timestep'], **free_args['c'])
