@@ -337,16 +337,20 @@ def patch_temporal_model(model, video_index=1, strength=2.0, window=0.2, falloff
     def wrapper(model_function, args):
         conds = args.get('c', {})
         payload = conds.get('minimax_payload') or {}
-        native = payload.get('layout')
-        if native is None:
+        # anchor: an object that is the same for every call of this sampling run. For one of core's context windows
+        # the payload has no layout (native is None); the marker then carries the run's layout and the window start.
+        anchor, stamped_frame0, native = token_drop.window_anchor(payload)
+        if anchor is None:
             raise RuntimeError('Native H3 layout missing. Update ComfyUI and use native AV latent conditioning.')
         dropping = token_drop_share > 0
         signature = token_drop.actual_signature(native, conds)
-        frame0 = token_drop.window_frame0(conds) if dropping else 0
-        cache, plan_cache, reference_cache, token_cache, free_cache, drop_cache = window_state(native, signature, frame0)
+        frame0 = stamped_frame0 if stamped_frame0 is not None else (token_drop.window_frame0(conds) if dropping else 0)
+        cache, plan_cache, reference_cache, token_cache, free_cache, drop_cache = window_state(anchor, signature, frame0)
+        native = anchor  # identity for the per-window caches below
         if cache[0] is not native:
-            # Align the actual window before core can rebuild the layout (Hybrid Windows, upscale between stages).
-            current = token_drop.window_layout(native, signature, payload)
+            # Align the actual window before core can rebuild the layout (Hybrid Windows, upscale between stages,
+            # core context windows).
+            current = token_drop.window_layout(payload.get('layout'), signature, payload, token_drop.layout_type(anchor, net))
             cache[:] = [native, temporal_layout(current, payload.get('refs', []), payload.get('keyframes'), video_index, allow_keyframes=native_rope), current]
         layout, source, target = cache[1]
         model_native = current = cache[2]
@@ -458,6 +462,7 @@ def patch_temporal_model(model, video_index=1, strength=2.0, window=0.2, falloff
         return result
 
     patched.set_model_unet_function_wrapper(wrapper)
+    token_drop.install_window_marker(patched)
     patched.model_options[MARKER] = dict(version=core.VERSION, video_index=video_index, backend=backend, **cfg)
     return patched
 

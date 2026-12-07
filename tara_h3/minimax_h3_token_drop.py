@@ -67,24 +67,85 @@ def actual_signature(native, conds):
     silently undo a pruned or time-aligned layout. Matching the actual window first avoids that."""
     shapes = conds.get('latent_shapes')
     if shapes is None:
+        if native is None:
+            raise RuntimeError('Native H3 layout missing. Update ComfyUI and use native AV latent conditioning.')
         return native.signature
     vs = shapes[0]
     return (conds['c_crossattn'].shape[1], vs[2], (vs[3]+1)//2*2, (vs[4]+1)//2*2, shapes[1][-1])
 
 
-def window_layout(native, signature, payload):
-    """The native layout for the actual window: `native` itself when it already matches."""
-    if native.signature == signature:
+def window_layout(native, signature, payload, layout_type=None):
+    """The native layout for the actual window: `native` itself when it already matches.
+
+    native is None for one of core's context windows (the payload carries no layout): it is then built here, as
+    core's forward would, from the window's own (cut) references."""
+    if native is not None and native.signature == signature:
         return native
-    return type(native)(*signature, keyframes=payload.get('keyframes'), refs=payload.get('refs'))
+    return (layout_type or type(native))(*signature, keyframes=payload.get('keyframes'), refs=payload.get('refs'))
+
+
+# Core's own context windows (MiniMax H3 Context Windows, ComfyUI >= #17989) cut a full-length reference video per
+# window and rebuild the payload for each one WITHOUT a layout ("forward rebuilds it for the window"), and they do not
+# publish where the window starts. install_window_marker stamps both on that per-window payload under this key:
+# (the run's own layout = a stable identity for the caches, the window's first timeline frame).
+WINDOW_KEY = 'tara_h3_window'
+
+
+def install_window_marker(patched):
+    """Make core's per-window payload say which window it is. No effect on a core without per-window payloads."""
+    base = getattr(patched, 'model', None)
+    if base is None or not hasattr(base, '_window_payload') or not hasattr(patched, 'add_object_patch'):
+        return False
+    current = patched.get_model_object('_window_payload')
+    if getattr(current, '_tara_window_marker', False):
+        return True
+
+    def window_payload(payload, window):
+        out = current(payload, window)
+        first = int(window.index_list[0])
+        anchor = payload.get('layout')
+        out[WINDOW_KEY] = (anchor if anchor is not None else payload.get('refs'), sum(frame_groups(first)))
+        return out
+
+    window_payload._tara_window_marker = True
+    patched.add_object_patch('_window_payload', window_payload)
+    return True
+
+
+def window_anchor(payload):
+    """(anchor, frame0 or None, layout or None) for this model call.
+
+    anchor is an object that stays the same for the whole sampling run (the caches key on it): the payload's own
+    layout, or for one of core's context windows the full run's layout that the marker stamped."""
+    native = payload.get('layout')
+    stamped = payload.get(WINDOW_KEY)
+    if stamped is not None:
+        return (native if native is not None else stamped[0]), int(stamped[1]), native
+    return native, None, native
 
 
 def window_frame0(conds):
+    stamped = (conds.get('minimax_payload') or {}).get(WINDOW_KEY)
+    if stamped is not None:
+        return int(stamped[1])
     options = conds.get('transformer_options') or {}
     for key in FRAME0_KEYS:
         if options.get(key) is not None:
             return int(options[key])
     return 0
+
+
+def layout_type(anchor, net=None):
+    """The packed layout class: the anchor's own when it is a layout, else the one of the model's module."""
+    if hasattr(anchor, 'position_ids') and hasattr(anchor, 'signature'):
+        return type(anchor)
+    import sys
+    module = sys.modules.get(type(net).__module__) if net is not None else None
+    found = getattr(module, 'PackedLayout', None)
+    if found is None:
+        import comfy.ldm.minimax.model as core_model
+        found = core_model.PackedLayout
+    return found
 
 
 def window_frames(frames, frame0, latent_t):
@@ -277,18 +338,18 @@ def patch_token_drop(model, frames, drop, video_index=1):
     def wrapper(model_function, args):
         conds = args.get('c', {})
         payload = conds.get('minimax_payload') or {}
-        native = payload.get('layout')
-        if native is None:
+        anchor, _, native = window_anchor(payload)
+        if anchor is None:
             raise RuntimeError('Native H3 layout missing. Update ComfyUI and use native AV latent conditioning.')
         if getattr(native, '_tara_keep', None) is not None:  # TARA downstream already applied this drop
             return previous(model_function, args) if previous else model_function(args['input'], args['timestep'], **conds)
         # One entry per window: window samplers alternate between windows, and each has its own frames and layout.
         signature, frame0 = actual_signature(native, conds), window_frame0(conds)
-        key = (id(native), signature, frame0)
+        key = (id(anchor), signature, frame0)
         state = states.get(key)
-        if state is None or state[0] is not native:
+        if state is None or state[0] is not anchor:
             refs = payload.get('refs', [])
-            current = window_layout(native, signature, payload)
+            current = window_layout(native, signature, payload, layout_type(anchor, net))
             source = motion_rows(current, refs, video_index)
             blk = [r for r in refs if r['kind'] in ('video', 'video_audio')][video_index - 1]
             x = args['input'][0] if isinstance(args['input'], (list, tuple)) else args['input']
@@ -301,11 +362,12 @@ def patch_token_drop(model, frames, drop, video_index=1):
                       f'(reference frames from {start}); packed rows {current.seq_len} -> {int(keep.sum())}', flush=True)
             while len(states) >= 32:
                 states.pop(next(iter(states)))
-            state = states[key] = (native, prune_layout(current, keep))
+            state = states[key] = (anchor, prune_layout(current, keep))
         copied = dict(args, c=dict(conds, minimax_payload=dict(payload, layout=state[1])))
         return previous(model_function, copied) if previous else model_function(copied['input'], copied['timestep'], **copied['c'])
 
     patched.set_model_unet_function_wrapper(wrapper)
+    install_window_marker(patched)
     patched.model_options[DROP_MARKER] = dict(drop=drop, video_index=video_index, frames=SharedFrames(frames))
     return patched
 

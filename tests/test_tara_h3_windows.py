@@ -365,3 +365,129 @@ def test_redistribute_with_token_drop_refuses_to_run_without_the_one_pass_kernel
     q = torch.randn(1, 2, n, 8)
     with pytest.raises(RuntimeError, match='Sage fused Triton kernel'):
         seen['override'](None, q, q, q, 2, skip_reshape=True, skip_output_reshape=True)
+
+
+# ---- core's own context windows (MiniMax H3 Context Windows, ComfyUI #17989 / #17993) ----
+# Core cuts a full-length reference video per window and hands the model a NEW payload per call, without a layout
+# and without a frame number in transformer_options; install_window_marker stamps (run layout, first frame) on it.
+
+def core_window_payload(full, r, frame0):
+    """What the model wrapper receives for one of core's windows: this window's references, no layout, the stamp."""
+    return {'refs': [dict(x) for x in r], drop.WINDOW_KEY: (full, frame0)}
+
+
+class CorePatcher(Model):
+    """A ModelPatcher with core's BaseModel._window_payload, as far as install_window_marker uses it."""
+    def __init__(self):
+        super().__init__()
+        self.object_patches = {}
+        self.model = type('Base', (), {})()
+        self.model._window_payload = lambda payload, window: {k: v for k, v in payload.items() if k != 'layout'}
+    def clone(self):
+        m = CorePatcher(); m.model = self.model
+        m.model_options = copy.deepcopy(self.model_options); m.object_patches = dict(self.object_patches)
+        return m
+    def get_model_object(self, key):
+        if key == 'diffusion_model': return NET
+        return self.object_patches.get(key, getattr(self.model, key))
+    def add_object_patch(self, key, value): self.object_patches[key] = value
+
+
+def test_window_marker_stamps_the_window_start_and_the_run_layout():
+    r, frames = refs(), two_windows()
+    full = CORE.PackedLayout(3, 12, 8, 8, 4, refs=r)
+    window = type('W', (), {})()
+    for build in (lambda: node.patch_temporal_model(CorePatcher()),
+                  lambda: drop.patch_token_drop(CorePatcher(), frames, 0.5),
+                  lambda: node.patch_temporal_model(drop.patch_token_drop(CorePatcher(), frames, 0.5))):
+        patched = build()
+        fn = patched.object_patches['_window_payload']
+        for first, frame0 in ((0, 0), (5, 17), (10, 34), (7, 22)):
+            window.index_list = list(range(first, first + 7))
+            out = fn(dict(layout=full, refs=r), window)
+            assert 'layout' not in out  # core's own result, plus the stamp
+            assert out[drop.WINDOW_KEY][0] is full and out[drop.WINDOW_KEY][1] == frame0
+        # one marker per model path, however many TARA-H3 nodes are chained
+        assert not getattr(patched.model._window_payload, '_tara_window_marker', False)
+        inner = [c.cell_contents for c in fn.__closure__ if callable(c.cell_contents)]
+        assert not any(getattr(f, '_tara_window_marker', False) for f in inner)
+
+
+@pytest.mark.parametrize('mode', node.REFERENCE_MODES)
+def test_core_context_windows_get_their_own_layout_and_drop(mode, monkeypatch):
+    r, frames = refs(), two_windows()
+    full = CORE.PackedLayout(3, 12, 8, 8, 4, refs=[dict(r[0]), dict(r[1], latent_t=12, ref_audio_t=4)])
+    measured = []
+    original = drop.keep_mask
+    monkeypatch.setattr(drop, 'keep_mask', lambda f, *a, **k: (measured.append(f.clone()), original(f, *a, **k))[1])
+    wrapper = node.patch_temporal_model(Model(), token_drop_share=0.5, reference_frames=frames, reference_mode=mode,
+                                        backend=node.BACKENDS[0]).model_options['model_function_wrapper']
+    layouts = {}
+    for step in range(3):  # sequential steps, then joint steps: a new payload dict on every call
+        for frame0 in (0, 22):
+            seen = {}
+            def fn(x, t, **c):
+                seen['layout'] = c['minimax_payload']['layout']
+                seen['override'] = c['transformer_options']['optimized_attention_override']
+                return 'ok'
+            assert call(wrapper, fn, core_window_payload(full, r, frame0)) == 'ok'
+            layout = seen['layout']
+            window = CORE.PackedLayout(3, 7, 8, 8, 2, refs=r)
+            keep_src = original(frames[frame0:frame0 + 22], 7, 4, 2, 0.5)
+            dropped = torch.ones(window.seq_len, dtype=torch.bool)
+            dropped[layout._tara_keep] = False
+            assert layout.signature == window.signature and layout._tara_full.signature == window.signature
+            assert torch.equal(torch.nonzero(dropped).flatten() - MOTION_START, torch.nonzero(~keep_src).flatten())
+            ctx = [c.cell_contents for c in seen['override'].__closure__ if isinstance(c.cell_contents, node.core.TemporalContext)][0]
+            assert ctx.times.shape[1] == layout.seq_len
+            if step:
+                assert layouts[frame0] is layout  # built once per window, not once per call
+            layouts[frame0] = layout
+    assert len(measured) == 2
+    assert torch.equal(measured[0], frames[:22]) and torch.equal(measured[1], frames[22:])
+
+
+def test_core_context_windows_without_drop_align_each_window():
+    r = refs()
+    full = CORE.PackedLayout(3, 12, 8, 8, 4, refs=r)
+    wrapper = node.patch_temporal_model(Model(), structure_guidance=1.5).model_options['model_function_wrapper']
+    seen = {0: [], 22: []}
+    for step in range(2):
+        for frame0 in (0, 22):
+            def fn(x, t, **c):
+                p = c['minimax_payload']
+                assert p['layout'].signature == (3, 7, 8, 8, 2)
+                if any(ref['kind'] == 'video_audio' for ref in p['refs']):
+                    seen[frame0].append(p['layout'])
+                    ta, tb, _ = next(s for s in p['layout'].segments if s[2] == 'video')
+                    torch.testing.assert_close(times(p['layout'], MOTION_START, MOTION_START + MOTION_ROWS), times(p['layout'], ta, tb), rtol=0, atol=1e-9)
+                    return torch.full((1,), 3.)
+                return torch.full((1,), 1.)
+            assert float(call(wrapper, fn, core_window_payload(full, r, frame0), sigma=.8)) == 4.
+    # same window = same layout on the next step; the two windows never share one (their references differ)
+    assert seen[0][0] is seen[0][1] and seen[22][0] is seen[22][1] and seen[0][0] is not seen[22][0]
+
+
+def test_standalone_drop_on_core_context_windows():
+    r, frames = refs(), two_windows()
+    full = CORE.PackedLayout(3, 12, 8, 8, 4, refs=r)
+    wrapper = drop.patch_token_drop(Model(), frames, 0.5).model_options['model_function_wrapper']
+    seen = {}
+    for step in range(2):
+        for frame0 in (0, 22):
+            layout = call(wrapper, lambda x, t, **c: c['minimax_payload']['layout'], core_window_payload(full, r, frame0))
+            window = CORE.PackedLayout(3, 7, 8, 8, 2, refs=r)
+            assert layout.signature == window.signature
+            assert torch.equal(layout.position_ids, window.position_ids[layout._tara_keep])
+            keep_src = drop.keep_mask(frames[frame0:frame0 + 22], 7, 4, 2, 0.5)
+            assert window.seq_len - layout.seq_len == int((~keep_src).sum())
+            if step:
+                assert seen[frame0] is layout
+            seen[frame0] = layout
+    assert not torch.equal(seen[0]._tara_keep, seen[22]._tara_keep)
+
+
+def test_missing_layout_without_a_window_stamp_still_raises():
+    wrapper = node.patch_temporal_model(Model()).model_options['model_function_wrapper']
+    with pytest.raises(RuntimeError, match='layout missing'):
+        call(wrapper, lambda x, t, **c: 'ok', dict(refs=refs()))
