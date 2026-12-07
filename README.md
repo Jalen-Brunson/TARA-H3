@@ -13,6 +13,14 @@ It adds no learned layers. The default `reference_mode = redistribute (any LoRA)
 
 The full method, equations, numerical checks and limitations are in the technical report: [research/README.md](research/README.md).
 
+> **This is a fork** of [alisson-anjos/TARA-H3](https://github.com/alisson-anjos/TARA-H3) (v0.5.1) with one addition: the
+> temporal layout and the reference token drop follow the window that is really being sampled. Upstream builds them once
+> for the whole run, which fails or drops the wrong tokens when a window sampler cuts the reference video per window:
+> ComfyUI's own **MiniMax H3 Context Windows** node (ComfyUI from 2026-12-06, with the reference video as long as the
+> generation), H3 Hybrid Windows, and an upscale between two sampling stages. Everything else is upstream's.
+> See "Window samplers and per-window token drop" in [docs/H3_NATIVE_TEMPORAL.md](docs/H3_NATIVE_TEMPORAL.md). Install this fork **instead of** the upstream
+> pack, not next to it.
+
 ## Example
 
 ![reference video, native MiniMax H3, TARA](docs/media/tara_vs_native_couple.gif)

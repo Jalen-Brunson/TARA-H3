@@ -231,13 +231,20 @@ CPU tests validate the temporal policy against the dense oracle, official-node r
 
 Neither this feature nor its tests change the active training backend.
 
-## Hybrid windows, PTD and per-window token drop (local `jb/main`, not upstream)
+## Window samplers and per-window token drop (this fork, not upstream)
 
 Window samplers (`H3HybridWindows`, the MMH3 looping/joint samplers) hand the model a different target per window, and
 an upscale between stages changes its size. ComfyUI builds the H3 layout once per sampling run and rebuilds any layout
 whose signature does not match the call, which would undo the clock alignment or the token drop. Both the Temporal
 Alignment node and the Reference Token Drop node therefore build their layout for the **actual window** of each call
 (`latent_shapes` + text length), in `content` and `bias only` mode, and for the structure-guidance pass.
+
+ComfyUI's own **MiniMax H3 Context Windows** node (ComfyUI #17989 / #17993) goes one step further: when the reference
+video is as long as the generation, core cuts it per window and hands the model a new payload for every call, without
+a layout and without a frame number. An object patch on the model's `_window_payload` stamps the run's own layout and
+the window's first timeline frame on that payload; both nodes then build the window's layout from its own (cut)
+references and measure the token drop on that window's frames. Connect the WHOLE motion video to `reference_frames`
+(the same frames that go into Reference to Video), never one window of it.
 
 - Feed the motion clip through native reference conditioning with `window_ref_video` on and the sampler's own
   chunk/overlap settings; leave the sampler's Add Guide inputs disconnected. Put the node before `H3HybridWindows` so
@@ -252,5 +259,6 @@ Alignment node and the Reference Token Drop node therefore build their layout fo
   attention plan or the drop mask on every model call.
 - Token drop still refuses Model Sparse Attention (sol-attn), Reference Binding and Token Weights.
 
-Tests: `tests/test_tara_h3_windows.py` (CPU), and `/workspace/analysis/tara_h3_port_20261130/test_integration.py`
-(real tiny H3 + PTD + Hybrid Windows + upscale, six variants). Visual quality still needs a real render.
+Tests: `tests/test_tara_h3_windows.py` (CPU). The same behaviour was also checked outside this repository on a real
+tiny H3 model with H3 Hybrid Windows (with an upscale between stages) and with ComfyUI's own MiniMax H3 Context
+Windows node (sequential steps, then joint steps).
